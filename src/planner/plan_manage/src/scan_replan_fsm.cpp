@@ -1087,7 +1087,9 @@ namespace scan_planner
         break;
       }
     }
-    if (t > planner_manager_->global_data_.global_duration_) // Last global point
+    // Exhaustion includes exact equality (e.g. a 0.25 m segment at 0.2 m/s).
+    // Otherwise a grid-aligned duration leaves the local target unset/stale.
+    if (t >= planner_manager_->global_data_.global_duration_) // Last global point
     {
       local_target_pt_ = end_pt_;
       target_t = planner_manager_->global_data_.global_duration_;

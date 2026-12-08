@@ -205,6 +205,18 @@ private:
       invalidateTrajectory("invalid B-spline duration or derivative");
       return;
     }
+    // A valid stationary spline is an explicit hold/stop, not a position
+    // correction to chase for its nominal duration. This also prevents tiny
+    // interpolation round-off (e.g. 0.6 -> 0.6000000000000001) becoming motion.
+    if ((points.colwise() - points.col(0)).isZero(1e-9))
+    {
+      last_trajectory_stamp_ = stamp;  // preserve the replay barrier after stop
+      traj_id_ = msg->traj_id;
+      receive_traj_ = false;
+      publishExecutionFrozen(false);
+      publishStop();
+      return;
+    }
     traj_ = {position, velocity, acceleration};
     traj_duration_ = duration;
     traj_id_ = msg->traj_id;

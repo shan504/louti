@@ -65,9 +65,62 @@ def generate_test_description():
             'max_vy': 0.1,
             'expected_odom_frame': 'gate_test_world',
         }], output='screen')
+    boundary_params = dict(params)
+    boundary_params.update({
+        'fsm.waypoints': [0.25, 0.0, 0.4],
+        'fsm.planning_horizon': 2.0,
+        'manager.planning_horizon': 2.0,
+    })
+    boundary_planner = launch_ros.actions.Node(
+        package='scan_planner', executable='scan_planner_node',
+        name='scan_planner_node', namespace='target_boundary_test',
+        parameters=[boundary_params], output='screen')
     return (launch.LaunchDescription([
-        planner, controller, launch_testing.actions.ReadyToTest()]),
-        {'planner': planner, 'controller': controller})
+        planner, controller, boundary_planner, launch_testing.actions.ReadyToTest()]),
+        {'planner': planner, 'controller': controller, 'boundary_planner': boundary_planner})
+
+
+class TestExactGlobalEndpoint(unittest.TestCase):
+    def test_grid_aligned_global_duration_selects_the_endpoint(self):
+        # Single-segment global timing is 4*d/v = 5 s. Target sampling is
+        # horizon/20/v = 0.5 s, so the loop exits with t == duration exactly.
+        # The previous strict `t > duration` left local_target_pt_ unset here.
+        rclpy.init()
+        node = rclpy.create_node('target_boundary_test_driver')
+        try:
+            prefix = '/target_boundary_test/'
+            odom_pub = node.create_publisher(Odometry, prefix + 'body_pose', qos_profile_sensor_data)
+            arm_pub = node.create_publisher(Bool, prefix + 'execution_enabled', 10)
+            splines = []
+            subscription = node.create_subscription(Bspline, prefix + 'planning/bspline', splines.append, 10)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.02)
+                if odom_pub.get_subscription_count() >= 2 and arm_pub.get_subscription_count() >= 1:
+                    break
+            else:
+                self.fail('Boundary planner subscriptions were not discovered')
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and not splines:
+                msg = Odometry()
+                msg.header.stamp = node.get_clock().now().to_msg()
+                msg.header.frame_id = 'gate_test_world'
+                msg.pose.pose.position.z = 0.4
+                msg.pose.pose.orientation.w = 1.0
+                odom_pub.publish(msg)
+                arm_pub.publish(Bool(data=True))
+                rclpy.spin_once(node, timeout_sec=0.01)
+                time.sleep(0.005)
+            self.assertTrue(splines, 'Exact target-sampling boundary must produce a trajectory')
+            # Uniform cubic endpoint; retiming changes knots but not geometry.
+            spline = splines[0]
+            points = np.array([[p.x, p.y, p.z] for p in spline.pos_pts])
+            endpoint = (points[-3] + 4.0 * points[-2] + points[-1]) / 6.0
+            np.testing.assert_allclose(endpoint, [0.25, 0.0, 0.4], atol=0.04)
+            node.destroy_subscription(subscription)
+        finally:
+            node.destroy_node()
+            rclpy.shutdown()
 
 
 class TestGateAndMeasuredRoute(unittest.TestCase):
@@ -114,8 +167,9 @@ class TestGateAndMeasuredRoute(unittest.TestCase):
 
     def assert_stopped(self):
         self.assertGreater(len(self.commands), 3)
-        self.assertTrue(all((c.linear.x, c.linear.y, c.angular.z) == (0.0, 0.0, 0.0)
-                            for c in self.commands[-3:]))
+        recent = [(c.linear.x, c.linear.y, c.angular.z) for c in self.commands[-3:]]
+        self.assertTrue(all(values == (0.0, 0.0, 0.0) for values in recent),
+                        f'Expected exact stop commands, received {recent}')
 
     def assert_first_target_only(self, splines):
         self.assertTrue(splines, 'A valid first-target trajectory should be generated')

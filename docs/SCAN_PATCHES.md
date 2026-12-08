@@ -37,6 +37,12 @@ active spline instead of continuing to correct endpoint error indefinitely.
 The controller tracks XY and yaw; it does not implement a stair-climbing gait.
 Controller completion nevertheless checks measured 3D proximity, so matching XY
 on a different stair height does not count as endpoint arrival.
+A valid constant-position spline is an explicit stop: it immediately drops the
+active tracking trajectory and repeatedly publishes exact zero commands. It
+does not chase the hold coordinate for the spline's nominal duration. The last
+accepted trajectory stamp is retained so a delayed older motion plan cannot
+restart it. This also avoids floating-point interpolation residues becoming
+nonzero commands after final arrival.
 
 ## Execution permission and measured waypoint progress
 
@@ -59,11 +65,60 @@ than silently replaced by a nearby point. Final measured arrival publishes an
 explicit stationary hold trajectory before route completion. `fsm.odom_timeout_sec`
 (default 0.3 s) guards both source timestamp and monotonic receipt age.
 
+The closed-loop controller treats a validated spline with identical control
+points as an explicit stop: it immediately clears active tracking and publishes
+exact zero commands, retaining the timestamp replay barrier. It does not chase
+the hold point until the spline duration expires. This prevents interpolation
+round-off at values such as 0.6 m from becoming tiny nonzero motion commands.
+The controller ROS test checks immediate and sustained stopping after a long
+hold replaces an active trajectory, without relaxing zero-output assertions.
+
 The manager's formerly hardcoded 0.2 m minimum planning distance is now
 `manager.min_plan_distance` (default 0.02 m), validated to be below the preset
 waypoint arrival tolerance. This avoids a dead zone between the tighter arrival
 tolerance and the old minimum planning distance. The indoor controller uses a
 smaller endpoint tolerance than the FSM.
+
+Local-target sampling also treats `t == global_duration` as the final point.
+Without this boundary case, a 0.25 m horizontal segment at 0.2 m/s can leave
+the target unset when its 5 s global duration exactly matches the 0.5 s
+sampling grid. The ROS route test includes this exact case and checks the
+published endpoint.
+
+## Strict three-dimensional trajectory limits
+
+Short stop-to-stop quintic initialization now accounts for its actual peak
+speed (`1.875 d/T`) and peak acceleration (`10 d/(sqrt(3) T²)`). The earlier
+`sqrt(d/a)` time guess substantially under-timed short stair segments. The
+previous partial interior-knot stretch followed by least-squares refitting
+could leave boundary acceleration too high; its per-axis feasibility check
+also disagreed with the final three-dimensional norm check.
+
+Before publication, `UniformBspline::retimeToLimits` instead computes maximum
+3D norms of all velocity and acceleration control points. Because derivative
+B-splines lie within their control-point convex hulls, these values bound the
+entire curve. Every knot is then affinely dilated by
+`max(1, velocity_bound/max_velocity, sqrt(acceleration_bound/max_acceleration))`,
+with a small conservative numerical margin when dilation is needed. Control
+points are unchanged, so the position curve, collision geometry, endpoint
+positions and relative progress along the curve remain unchanged. The stored
+knot interval and serialized knots are updated consistently. Final physical
+limits are the configured `manager.max_vel` and `manager.max_acc`, without
+additive or multiplicative tolerance allowances.
+
+Time dilation rescales nonzero endpoint velocities by `1/scale` and endpoint
+accelerations by `1/scale²`; it does **not** preserve arbitrary nonzero boundary
+derivatives. Zero boundary derivatives remain zero. This deliberate tradeoff
+is suitable for the supervised waypoint pilot with the separate actuator
+acceleration gate; it is not a proof of exact dynamic-state continuity or of
+legged contact stability during a moving replan.
+
+The C++ `test_uniform_bspline` tests a short seven-control-point curve,
+normalized-phase position invariance, updated duration/interval, whole-curve
+0.2 m/s and 0.3 m/s² bounds, boundary derivative scaling, and rejected invalid
+limits. The gated ROS route test now uses the same low limits and verifies
+bounds from every published spline, including the final hold. It waits beyond
+the actual emitted trajectory duration rather than assuming fast motion.
 
 ## Extrinsic parameters
 

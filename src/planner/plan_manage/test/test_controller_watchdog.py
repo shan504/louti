@@ -147,3 +147,16 @@ class TestControllerWatchdog(unittest.TestCase):
         self.odom_pub.publish(bad)
         self.pump(0.1, odom=False)
         self.assert_stopped()
+
+    def test_stationary_hold_stops_immediately_with_exact_zero(self):
+        self.start_motion()
+        hold = self.spline()
+        # Deliberately non-binary-exact coordinates and a long nominal duration.
+        # This must mean stop even before duration expires, not chase the point.
+        hold.pos_pts = [Point(x=0.6, y=0.0, z=1.0) for _ in range(8)]
+        hold.knots = [float(i - 3) for i in range(12)]
+        self.spline_pub.publish(hold)
+        self.pump(0.20)
+        self.assert_stopped()
+        self.pump(0.20)
+        self.assert_stopped()
