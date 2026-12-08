@@ -11,6 +11,7 @@ import launch_testing.actions
 import pytest
 import rclpy
 import yaml
+import numpy as np
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
@@ -30,6 +31,13 @@ def generate_test_description():
         'fsm.waypoint_tolerance': 0.12,
         'fsm.odom_timeout_sec': 0.3,
         'manager.min_plan_distance': 0.02,
+        'manager.max_vel': 0.2,
+        'manager.max_acc': 0.3,
+        'manager.feasibility_tolerance': 0.0,
+        'optimization.max_vel': 0.2,
+        'optimization.max_acc': 0.3,
+        'optimization.vel_tolerance': 0.0,
+        'optimization.acc_tolerance': 0.0,
         'require_execution_enabled': True,
         'execution_enabled_timeout_sec': 0.3,
         'grid_map.resolution': 0.1,
@@ -53,6 +61,8 @@ def generate_test_description():
             'odom_timeout_sec': 0.3,
             'max_control_gap_sec': 0.5,
             'finish_dist': 0.08,
+            'max_vx': 0.2,
+            'max_vy': 0.1,
             'expected_odom_frame': 'gate_test_world',
         }], output='screen')
     return (launch.LaunchDescription([
@@ -68,8 +78,11 @@ class TestGateAndMeasuredRoute(unittest.TestCase):
         prefix = '/gate_route_test/'
         cls.odom_pub = cls.node.create_publisher(Odometry, prefix + 'body_pose', qos_profile_sensor_data)
         cls.arm_pub = cls.node.create_publisher(Bool, prefix + 'execution_enabled', 10)
-        cls.splines, cls.commands, cls.markers = [], [], []
-        cls.spline_sub = cls.node.create_subscription(Bspline, prefix + 'planning/bspline', cls.splines.append, 10)
+        cls.splines, cls.commands, cls.markers, cls.all_splines = [], [], [], []
+        def on_spline(msg):
+            cls.splines.append(msg)
+            cls.all_splines.append(msg)
+        cls.spline_sub = cls.node.create_subscription(Bspline, prefix + 'planning/bspline', on_spline, 10)
         cls.command_sub = cls.node.create_subscription(Twist, prefix + 'cmd_vel', cls.commands.append, 10)
         cls.marker_sub = cls.node.create_subscription(Marker, prefix + 'goal_point', cls.markers.append, 10)
         deadline = time.monotonic() + 15.0
@@ -109,20 +122,45 @@ class TestGateAndMeasuredRoute(unittest.TestCase):
         self.assertTrue(all(max(p.x for p in s.pos_pts) < 0.48 for s in splines),
                         'Stationary/unarrived robot must never advance to the 0.6 m waypoint')
 
+    def assert_dynamic_limits(self, splines):
+        for spline in splines:
+            points = np.array([[p.x, p.y, p.z] for p in spline.pos_pts])
+            knots = np.asarray(spline.knots)
+            degree = spline.order
+            self.assertEqual(degree, 3)
+            velocities = degree * np.diff(points, axis=0) / np.array([
+                knots[i + degree + 1] - knots[i + 1]
+                for i in range(len(points) - 1)])[:, None]
+            velocity_knots = knots[1:-1]
+            accelerations = (degree - 1) * np.diff(velocities, axis=0) / np.array([
+                velocity_knots[i + degree] - velocity_knots[i + 1]
+                for i in range(len(velocities) - 1)])[:, None]
+            self.assertTrue(np.isfinite(velocities).all() and np.isfinite(accelerations).all())
+            self.assertLessEqual(np.linalg.norm(velocities, axis=1).max(), 0.2 + 1e-7)
+            self.assertLessEqual(np.linalg.norm(accelerations, axis=1).max(), 0.3 + 1e-7)
+
     def test_disabled_elapsed_time_and_rearm_preserve_route(self):
         # Longer than a nominal short trajectory, but execution has never been enabled.
         self.pump(2.0)
         self.assertEqual(self.splines, [])
         self.assert_stopped()  # zeros remain available for the actuator gate readiness check
 
-        self.pump(3.0, enabled=True)
+        self.pump(1.0, enabled=True)
+        self.assert_first_target_only(self.splines)
+        first = self.splines[0]
+        first_duration = first.knots[len(first.pos_pts)] - first.knots[first.order]
+        self.assertLess(first_duration, 20.0)
+        # The slower hardware limits lengthen a segment. Wait beyond the actual
+        # published duration rather than assuming a fast arbitrary wall time.
+        self.pump(first_duration + 0.5, enabled=True)
+        self.assertGreaterEqual(len(self.splines), 2)
         self.assert_first_target_only(self.splines)
         self.assertTrue(self.markers)
         self.assertTrue(all(m.header.frame_id == 'gate_test_world' for m in self.markers))
 
         # XY proximity alone is not stair arrival: Z still differs by 0.3 m.
         self.splines.clear()
-        self.pump(2.0, position=(0.25, 0.0, 0.4), enabled=True)
+        self.pump(first_duration + 0.5, position=(0.25, 0.0, 0.4), enabled=True)
         self.assert_first_target_only(self.splines)
 
         self.pump(0.2, position=(0.1, 0.0, 0.45), enabled=False)
@@ -155,3 +193,4 @@ class TestGateAndMeasuredRoute(unittest.TestCase):
                                    for p in s.pos_pts) for s in self.splines),
                         'Final measured arrival must publish an explicit hold trajectory')
         self.assert_stopped()
+        self.assert_dynamic_limits(self.all_splines)

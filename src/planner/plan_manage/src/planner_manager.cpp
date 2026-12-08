@@ -58,6 +58,9 @@ namespace scan_planner
     pp_.max_vel_ = get_double("manager.max_vel", -1.0);
     pp_.max_acc_ = get_double("manager.max_acc", -1.0);
     pp_.max_jerk_ = get_double("manager.max_jerk", -1.0);
+    if (!std::isfinite(pp_.max_vel_) || !std::isfinite(pp_.max_acc_) ||
+        pp_.max_vel_ <= 0.0 || pp_.max_acc_ <= 0.0)
+      throw std::invalid_argument("manager.max_vel and manager.max_acc must be finite and positive");
     pp_.vel_tolerance_ = get_double("optimization.vel_tolerance", 1.0);
     pp_.acc_tolerance_ = get_double("optimization.acc_tolerance", 1.0);
     pp_.feasibility_tolerance_ = get_double("manager.feasibility_tolerance", 0.0);
@@ -124,8 +127,13 @@ namespace scan_planner
 
         PolynomialTraj gl_traj;
 
-        double dist = (start_pt - local_target_pt).norm();
-        double time = pow(pp_.max_vel_, 2) / pp_.max_acc_ > dist ? sqrt(dist / pp_.max_acc_) : (dist - pow(pp_.max_vel_, 2) / pp_.max_acc_) / pp_.max_vel_ + 2 * pp_.max_vel_ / pp_.max_acc_;
+        const double dist = (start_pt - local_target_pt).norm();
+        // A zero-boundary-derivative quintic has peak speed 1.875*d/T and
+        // peak acceleration (10/sqrt(3))*d/T^2, not d/T^2. The old sqrt(d/a)
+        // initialization under-timed short stair segments by a factor ~2.4.
+        // Nonzero boundary states are handled by the final exact retiming bound.
+        const double time = 1.05 * std::max(1.875 * dist / pp_.max_vel_,
+            std::sqrt((10.0 / std::sqrt(3.0)) * dist / pp_.max_acc_));
 
         if (!flag_randomPolyTraj)
         {
@@ -283,28 +291,21 @@ namespace scan_planner
     t_opt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     t_start = std::chrono::steady_clock::now();
 
-    /*** STEP 3: REFINE(RE-ALLOCATE TIME) IF NECESSARY ***/
+    /*** STEP 3: GEOMETRY-PRESERVING RETIMING ***/
     UniformBspline pos = UniformBspline(ctrl_pts, 3, ts);
-    pos.setPhysicalLimits(pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
-
-    double ratio;
-    bool flag_step_2_success = true;
-    if (!pos.checkFeasibility(ratio, false))
+    double time_scale = 1.0;
+    // Full-knot affine dilation preserves the collision-checked path. The old
+    // partial interior stretch + refit could change geometry and leave boundary
+    // acceleration infeasible, especially on short/diagonal stair segments.
+    if (!pos.retimeToLimits(pp_.max_vel_, pp_.max_acc_, time_scale) ||
+        !checkDynamicFeasibility(pos))
     {
-      cout << "Need to reallocate time." << endl;
-
-      Eigen::MatrixXd optimal_control_points;
-      flag_step_2_success = refineTrajAlgo(pos, start_end_derivatives, ratio, ts, optimal_control_points);
-      if (flag_step_2_success)
-        pos = UniformBspline(optimal_control_points, 3, ts);
-    }
-
-    if (!flag_step_2_success || !checkDynamicFeasibility(pos))
-    {
-      printf("\033[34mThis refined trajectory is unsafe or dynamically infeasible. Skip publishing it.\n\033[0m");
+      RCLCPP_WARN(node_->get_logger(), "Trajectory retiming failed; no path will be published");
       continuous_failures_count_++;
       return false;
     }
+    if (time_scale > 1.001)
+      RCLCPP_DEBUG(node_->get_logger(), "Dilated trajectory time by %.3f to satisfy 3D limits", time_scale);
 
     t_refine = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
@@ -516,14 +517,14 @@ namespace scan_planner
     UniformBspline acc_traj = vel_traj.getDerivative();
     const double duration = position_traj.getTimeSum();
     const double sample_dt = std::max(0.01, std::min(0.05, duration / 50.0));
-    const double vel_limit = pp_.max_vel_ + pp_.vel_tolerance_;
-    const double acc_limit = pp_.max_acc_ + pp_.acc_tolerance_;
+    const double vel_limit = pp_.max_vel_;
+    const double acc_limit = pp_.max_acc_;
 
     for (double t = 0.0; t < duration + 1e-6; t += sample_dt)
     {
       const double tc = std::min(t, duration);
       Eigen::Vector3d vel = vel_traj.evaluateDeBoorT(tc);
-      if (vel.norm() > vel_limit)
+      if (!vel.allFinite() || vel.norm() > vel_limit * (1.0 + 1e-9))
       {
         RCLCPP_WARN(node_->get_logger(),
                     "Dynamic feasibility failed: velocity at t=%.3f is %.3f > %.3f",
@@ -532,7 +533,7 @@ namespace scan_planner
       }
 
       Eigen::Vector3d acc = acc_traj.evaluateDeBoorT(tc);
-      if (acc.norm() > acc_limit)
+      if (!acc.allFinite() || acc.norm() > acc_limit * (1.0 + 1e-9))
       {
         RCLCPP_WARN(node_->get_logger(),
                     "Dynamic feasibility failed: acceleration at t=%.3f is %.3f > %.3f",

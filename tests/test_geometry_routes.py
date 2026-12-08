@@ -8,7 +8,7 @@ import yaml
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src/louti_bringup'))
 from louti_bringup.geometry import transform, body_pose, matrix_quaternion, quaternion_matrix, nearest_distance
-from louti_bringup.routes import load_route, save_route
+from louti_bringup.routes import load_route, save_route, at_route_start
 
 
 class GeometryTests(unittest.TestCase):
@@ -28,6 +28,11 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError): quaternion_matrix([0.,0.,0.,0.])
     def test_corridor_is_3d_not_flattened_across_floors(self):
         self.assertGreater(nearest_distance([.5,0.,3.],[[0.,0.,0.],[1.,0.,0.]]),2.9)
+    def test_route_start_requires_forward_alignment(self):
+        points=[[0.,0.,.4],[.4,0.,.6]]
+        self.assertTrue(at_route_start([0.,0.,.4],0.,points,.3))
+        self.assertFalse(at_route_start([0.,0.,.4],math.pi,points,.3))
+        self.assertFalse(at_route_start([0.,0.,3.4],0.,points,.3))
     def test_route_round_trip_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)/'route.yaml'

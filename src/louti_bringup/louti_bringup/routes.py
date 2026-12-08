@@ -24,8 +24,17 @@ def load_route(path):
     distances = np.linalg.norm(np.diff(points, axis=0), axis=1)
     if np.any(distances < .03) or np.any(distances > 1.5):
         raise ValueError('Adjacent waypoints must be 0.03..1.5 m apart; record closely on stairs')
+    if np.any(np.linalg.norm(np.diff(points[:,:2],axis=0),axis=1) < .03):
+        raise ValueError('A route segment must have horizontal travel; do not record vertical body bobbing')
     data['body_waypoints'] = points.tolist()
     return data
+
+
+def at_route_start(position, yaw, points, tolerance):
+    delta=np.asarray(points[1],dtype=float)-np.asarray(points[0],dtype=float)
+    heading=math.atan2(delta[1],delta[0])
+    error=math.atan2(math.sin(heading-yaw),math.cos(heading-yaw))
+    return np.linalg.norm(np.asarray(position)-np.asarray(points[0])) <= tolerance and abs(error) <= .5
 
 
 def save_route(path, session, points):
@@ -102,8 +111,9 @@ def record_main(args=None):
                 print('Waiting for fresh valid localization.', flush=True)
                 continue
             p = vector(state['pose'], 3)
-            if points and not .03 <= np.linalg.norm(p-np.array(points[-1])) <= 1.5:
-                print('Distance must be 0.03..1.5 m from previous point; on stairs use 0.3..0.5 m.', flush=True)
+            if points and (not .03 <= np.linalg.norm(p-np.array(points[-1])) <= 1.5 or
+                           np.linalg.norm(p[:2]-np.array(points[-1])[:2]) < .03):
+                print('Distance must be 0.03..1.5 m with horizontal travel; on stairs use 0.3..0.5 m.', flush=True)
                 continue
             points.append(p.tolist())
             print(f'{len(points)}: {np.round(p,3).tolist()}', flush=True)
@@ -155,12 +165,12 @@ def guard_main(args=None):
             self.cmd_rx=time.monotonic()
         def tick(self):
             valid=False
-            reason=self.fault or 'Waiting for same-session pose at route start'
+            reason=self.fault or 'Move to this session route start and face the first segment (within 0.5 rad)'
             if not self.fault and self.pose and self.session == self.route['session_id'] and time.monotonic()-self.rx < .3:
                 p,yaw=self.pose
                 points=self.route['body_waypoints']
                 if not self.entered:
-                    self.entered=np.linalg.norm(np.array(p)-np.array(points[0])) <= self.start_radius
+                    self.entered=at_route_start(p,yaw,points,self.start_radius)
                 if self.entered:
                     valid=nearest_distance(p,points)<=self.radius
                     reason='ready' if valid else 'Body left recorded route corridor'

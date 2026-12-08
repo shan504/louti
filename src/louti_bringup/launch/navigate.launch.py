@@ -28,6 +28,8 @@ def setup(context):
         'fsm.planning_horizon':2.0,'manager.planning_horizon':2.0,
         'manager.max_vel':cfg['max_vx'],'optimization.max_vel':cfg['max_vx'],
         'manager.max_acc':.3,'optimization.max_acc':.3,'manager.min_plan_distance':.02,
+        'manager.feasibility_tolerance':0.0,
+        'optimization.vel_tolerance':0.0,'optimization.acc_tolerance':0.0,
         'grid_map.frame_id':'louti_world','grid_map.sliding_map_frame_id':'louti_sliding',
         'grid_map.ground_height':-3.0,'grid_map.body_height':cfg['body_height_m'],
         'grid_map.cloud_is_world':True,'grid_map.need_extrinsic':False,

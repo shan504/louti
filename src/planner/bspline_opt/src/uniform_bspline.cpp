@@ -1,4 +1,5 @@
 #include "bspline_opt/uniform_bspline.h"
+#include <cmath>
 
 namespace scan_planner
 {
@@ -189,6 +190,48 @@ namespace scan_planner
     ratio = max(max_vel / limit_vel_, sqrt(fabs(max_acc) / limit_acc_));
 
     return fea;
+  }
+
+  bool UniformBspline::retimeToLimits(double max_velocity, double max_acceleration,
+                                      double &time_scale)
+  {
+    time_scale = 1.0;
+    if (!std::isfinite(max_velocity) || !std::isfinite(max_acceleration) ||
+        max_velocity <= 0.0 || max_acceleration <= 0.0 || p_ < 2 ||
+        control_points_.cols() <= p_ || !control_points_.allFinite() ||
+        u_.size() != control_points_.cols() + p_ + 1 || !u_.allFinite())
+      return false;
+    for (int i = 1; i < u_.size(); ++i)
+      if (u_(i) - u_(i - 1) <= 1e-9)
+        return false;
+
+    // Derivative B-splines stay in the convex hull of their control points.
+    // Bounding vector norms here bounds the entire curve, not just samples or
+    // each Cartesian component independently.
+    auto velocity = getDerivative();
+    auto acceleration = velocity.getDerivative();
+    const Eigen::MatrixXd velocities = velocity.getControlPoint();
+    const Eigen::MatrixXd accelerations = acceleration.getControlPoint();
+    if (!velocities.allFinite() || !accelerations.allFinite())
+      return false;
+    const double velocity_bound = velocities.colwise().norm().maxCoeff();
+    const double acceleration_bound = accelerations.colwise().norm().maxCoeff();
+    time_scale = std::max({1.0, velocity_bound / max_velocity,
+                           std::sqrt(acceleration_bound / max_acceleration)});
+    if (!std::isfinite(time_scale))
+      return false;
+    if (time_scale > 1.0)
+    {
+      time_scale *= 1.001;  // numerical margin, never an increase of a limit
+      const double anchor = u_(p_);
+      const Eigen::VectorXd stretched =
+          (u_.array() - anchor) * time_scale + anchor;
+      if (!stretched.allFinite() || !std::isfinite(interval_ * time_scale))
+        return false;
+      u_ = stretched;
+      interval_ *= time_scale;
+    }
+    return true;
   }
 
   void UniformBspline::lengthenTime(const double &ratio)

@@ -65,6 +65,9 @@ namespace scan_planner
     void setPhysicalLimits(const double &vel, const double &acc, const double &tolerance);
     bool checkFeasibility(double &ratio, bool show = false);
     void lengthenTime(const double &ratio);
+    // Uniformly dilate all knots to bound full 3D velocity/acceleration norms.
+    // Geometry and endpoint positions are unchanged; derivatives scale with time.
+    bool retimeToLimits(double max_velocity, double max_acceleration, double &time_scale);
 
     /* for performance evaluation */
 

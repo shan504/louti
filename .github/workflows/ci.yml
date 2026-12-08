@@ -69,13 +69,24 @@ jobs:
             --env ROS_LOG_DIR=/tmp/louti-ros/log \
             --workdir /opt/louti louti:ci bash -eo pipefail -c '
               mkdir -p "$HOME" "$ROS_LOG_DIR"
+              # Run every independent validation phase, preserving all failures.
+              set +e
               colcon test --base-paths /opt/louti/src \
-                --packages-select scan_planner --executor sequential \
+                --packages-select bspline_opt scan_planner --executor sequential \
                 --event-handlers console_direct+ \
-                --ctest-args -R "test_(controller_watchdog|gate_route|planner_startup|waypoint_parameters)" \
+                --ctest-args -R "test_(uniform_bspline|controller_watchdog|gate_route|planner_startup|waypoint_parameters)" \
                   --output-on-failure --no-tests=error
+              test_command_status=$?
               colcon test-result --test-result-base /opt/louti/build --verbose
+              test_result_status=$?
               python3 /opt/louti/tests/ros_gate_smoke.py
+              gate_smoke_status=$?
+              set -e
+              printf "Validation exit codes: colcon_test=%s test_result=%s gate_smoke=%s\\n" \
+                "$test_command_status" "$test_result_status" "$gate_smoke_status"
+              if (( test_command_status != 0 || test_result_status != 0 || gate_smoke_status != 0 )); then
+                exit 1
+              fi
             ' 2>&1 | tee ros-tests.log
       - name: Collect ROS test reports
         if: always()
