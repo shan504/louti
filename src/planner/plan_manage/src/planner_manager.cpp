@@ -3,6 +3,7 @@
 #include <chrono>
 #include <thread>
 #include <stdexcept>
+#include <cmath>
 
 namespace scan_planner
 {

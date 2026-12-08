@@ -19,7 +19,10 @@ import time
 import unittest
 
 
-interfaces = {name for _index, name in socket.if_nameindex()}
+try:
+    interfaces = {name for _index, name in socket.if_nameindex()}
+except OSError as exc:
+    raise SystemExit(f"Refusing ROS motor-interface smoke test: cannot verify network isolation: {exc}") from exc
 if interfaces != {"lo"}:
     raise SystemExit(
         "Refusing ROS motor-interface smoke test outside an isolated loopback-only "

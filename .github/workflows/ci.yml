@@ -72,7 +72,7 @@ jobs:
               colcon test --base-paths /opt/louti/src \
                 --packages-select scan_planner --executor sequential \
                 --event-handlers console_direct+ \
-                --ctest-args -R "test_(controller_watchdog|planner_startup|waypoint_parameters)" \
+                --ctest-args -R "test_(controller_watchdog|gate_route|planner_startup|waypoint_parameters)" \
                   --output-on-failure --no-tests=error
               colcon test-result --test-result-base /opt/louti/build --verbose
               python3 /opt/louti/tests/ros_gate_smoke.py

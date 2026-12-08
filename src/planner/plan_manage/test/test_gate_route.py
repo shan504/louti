@@ -1,0 +1,152 @@
+"""Synthetic route execution test. No sensor, SDK, actuator bridge or robot is used."""
+
+import os
+import time
+import unittest
+
+import launch
+import launch_ros.actions
+import launch_testing
+import launch_testing.actions
+import pytest
+import rclpy
+import yaml
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
+from scan_planner_msgs.msg import Bspline
+from std_msgs.msg import Bool
+
+
+@pytest.mark.launch_test
+def generate_test_description():
+    path = os.path.join(os.path.dirname(__file__), '..', 'config', 'planner.yaml')
+    with open(path, encoding='utf-8') as stream:
+        params = yaml.safe_load(stream)['scan_planner_node']['ros__parameters']
+    params.update({
+        'fsm.navi_mode': 2,
+        'fsm.waypoints': [0.3, 0.0, 0.7, 0.6, 0.0, 1.0],
+        'fsm.waypoint_tolerance': 0.12,
+        'fsm.odom_timeout_sec': 0.3,
+        'manager.min_plan_distance': 0.02,
+        'require_execution_enabled': True,
+        'execution_enabled_timeout_sec': 0.3,
+        'grid_map.resolution': 0.1,
+        'grid_map.sliding_map_size_x': 4.0,
+        'grid_map.sliding_map_size_y': 4.0,
+        'grid_map.sliding_map_size_z': 3.0,
+        'grid_map.local_update_range_x': 2.0,
+        'grid_map.local_update_range_y': 2.0,
+        'grid_map.local_update_range_z': 1.5,
+    })
+    planner = launch_ros.actions.Node(
+        package='scan_planner', executable='scan_planner_node',
+        name='scan_planner_node', namespace='gate_route_test',
+        parameters=[params], output='screen')
+    controller = launch_ros.actions.Node(
+        package='scan_planner', executable='closed_loop_controller',
+        namespace='gate_route_test', parameters=[{
+            'require_execution_enabled': True,
+            'execution_enabled_timeout_sec': 0.3,
+            'odom_timeout_sec': 0.3,
+            'max_control_gap_sec': 0.5,
+            'finish_dist': 0.08,
+            'expected_odom_frame': 'world',
+        }], output='screen')
+    return (launch.LaunchDescription([
+        planner, controller, launch_testing.actions.ReadyToTest()]),
+        {'planner': planner, 'controller': controller})
+
+
+class TestGateAndMeasuredRoute(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rclpy.init()
+        cls.node = rclpy.create_node('gate_route_test_driver')
+        prefix = '/gate_route_test/'
+        cls.odom_pub = cls.node.create_publisher(Odometry, prefix + 'body_pose', qos_profile_sensor_data)
+        cls.arm_pub = cls.node.create_publisher(Bool, prefix + 'execution_enabled', 10)
+        cls.splines, cls.commands = [], []
+        cls.spline_sub = cls.node.create_subscription(Bspline, prefix + 'planning/bspline', cls.splines.append, 10)
+        cls.command_sub = cls.node.create_subscription(Twist, prefix + 'cmd_vel', cls.commands.append, 10)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            rclpy.spin_once(cls.node, timeout_sec=0.02)
+            if cls.odom_pub.get_subscription_count() >= 2 and cls.arm_pub.get_subscription_count() >= 2:
+                break
+        else:
+            raise RuntimeError('Both gated node subscriptions must be discovered')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.node.destroy_node()
+        rclpy.shutdown()
+
+    def pump(self, seconds, position=(0.0, 0.0, 0.4), enabled=False):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            msg = Odometry()
+            msg.header.stamp = self.node.get_clock().now().to_msg()
+            msg.header.frame_id = 'world'
+            msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z = position
+            msg.pose.pose.orientation.w = 1.0
+            self.odom_pub.publish(msg)
+            if enabled is not None:
+                self.arm_pub.publish(Bool(data=enabled))
+            rclpy.spin_once(self.node, timeout_sec=0.01)
+            time.sleep(0.005)
+
+    def assert_stopped(self):
+        self.assertGreater(len(self.commands), 3)
+        self.assertTrue(all((c.linear.x, c.linear.y, c.angular.z) == (0.0, 0.0, 0.0)
+                            for c in self.commands[-3:]))
+
+    def assert_first_target_only(self, splines):
+        self.assertTrue(splines, 'A valid first-target trajectory should be generated')
+        self.assertTrue(all(max(p.x for p in s.pos_pts) < 0.48 for s in splines),
+                        'Stationary/unarrived robot must never advance to the 0.6 m waypoint')
+
+    def test_disabled_elapsed_time_and_rearm_preserve_route(self):
+        # Longer than a nominal short trajectory, but execution has never been enabled.
+        self.pump(2.0)
+        self.assertEqual(self.splines, [])
+        self.assert_stopped()  # zeros remain available for the actuator gate readiness check
+
+        self.pump(3.0, enabled=True)
+        self.assert_first_target_only(self.splines)
+
+        # XY proximity alone is not stair arrival: Z still differs by 0.3 m.
+        self.splines.clear()
+        self.pump(2.0, position=(0.25, 0.0, 0.4), enabled=True)
+        self.assert_first_target_only(self.splines)
+
+        self.pump(0.2, position=(0.1, 0.0, 0.45), enabled=False)
+        self.splines.clear()
+        self.pump(1.0, position=(0.1, 0.0, 0.45), enabled=False)
+        self.assertEqual(self.splines, [])
+        self.assert_stopped()
+
+        self.pump(2.0, position=(0.1, 0.0, 0.45), enabled=True)
+        self.assert_first_target_only(self.splines)
+        # A rearmed plan uses the measured pose, not a pre-disarm nominal start.
+        self.assertTrue(any(abs(s.pos_pts[0].x - 0.1) < 0.05 for s in self.splines))
+
+        # Missing permission heartbeat must stop despite continuing valid odometry.
+        self.pump(0.7, position=(0.1, 0.0, 0.45), enabled=None)
+        self.splines.clear()
+        self.pump(0.4, position=(0.1, 0.0, 0.45), enabled=None)
+        self.assertEqual(self.splines, [])
+        self.assert_stopped()
+
+        # Only actual 3D arrival permits the second taught waypoint.
+        self.pump(0.15, position=(0.1, 0.0, 0.45), enabled=True)
+        self.splines.clear()
+        self.pump(2.0, position=(0.3, 0.0, 0.7), enabled=True)
+        self.assertTrue(any(max(p.x for p in s.pos_pts) > 0.48 for s in self.splines))
+
+        self.splines.clear()
+        self.pump(0.7, position=(0.6, 0.0, 1.0), enabled=True)
+        self.assertTrue(any(all(abs(p.x - 0.6) < 1e-6 and abs(p.z - 1.0) < 1e-6
+                                   for p in s.pos_pts) for s in self.splines),
+                        'Final measured arrival must publish an explicit hold trajectory')
+        self.assert_stopped()

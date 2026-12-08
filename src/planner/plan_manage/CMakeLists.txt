@@ -61,6 +61,7 @@ if(BUILD_TESTING)
   add_launch_test(test/test_planner_startup.py TIMEOUT 30)
   add_launch_test(test/test_waypoint_parameters.py TIMEOUT 30)
   add_launch_test(test/test_controller_watchdog.py TIMEOUT 60)
+  add_launch_test(test/test_gate_route.py TIMEOUT 90)
 endif()
 
 ament_package()

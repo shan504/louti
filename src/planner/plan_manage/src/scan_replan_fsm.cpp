@@ -74,6 +74,9 @@ namespace scan_planner
     visualization_.reset(new PlanningVisualization(node_));
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
+    if (navi_mode_ == NAVI_MODE::PRESET_TARGET &&
+        planner_manager_->pp_.min_plan_distance >= waypoint_tolerance_)
+      throw std::invalid_argument("manager.min_plan_distance must be below fsm.waypoint_tolerance");
     discardLocalTrajectory();
 
     /* callback */
@@ -637,6 +640,9 @@ namespace scan_planner
         ++current_wp_;
         if (current_wp_ >= static_cast<int>(active_waypoints_.size()))
         {
+          // Explicitly replace the controller's last motion path with a hold.
+          callEmergencyStop(odom_pos_);
+          discardLocalTrajectory();
           active_waypoints_.clear();
           have_target_ = false;
           trigger_ = false;

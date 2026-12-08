@@ -48,3 +48,17 @@
 ## 已完成验证与边界
 
 `python3 -m unittest discover -s tests -p test_safety.py -v` 覆盖默认静默、使能前提、禁止旧命令重放、各输入超时、无效/非有限速度、冲突门控、故障锁定、有界重复停止、速度和加速度上限、立即停止及时间戳检查。ROS 图发现、Unitree DDS 通信和真机停止效果必须另行实测；纯 Python 测试不代表已通过真机爬楼测试。
+
+另提供 `tests/ros_gate_smoke.py`，使用真正的 ROS 节点、服务、QoS 与 `unitree_api/Request` 消息，但接收端是测试代码中的假机器人。它检查默认启动/退出静默、缺少输入时拒绝使能、新命令才可执行、里程计中断后恰好三次停止且不自动恢复，以及安装后的 console entrypoint 能启动并响应 SIGTERM。文件名特意不匹配普通 `test_*.py`，只应在已构建的 ROS 容器内运行：
+
+```bash
+docker run --rm --network none \
+  -e ROS_DOMAIN_ID=197 -e ROS_LOCALHOST_ONLY=1 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -e HOME=/tmp/louti-home -e ROS_HOME=/tmp/louti-ros \
+  -e ROS_LOG_DIR=/tmp/louti-ros/log \
+  -v "$PWD/tests:/tests:ro" \
+  louti:ci bash -c 'mkdir -p "$HOME" "$ROS_LOG_DIR"; python3 /tests/ros_gate_smoke.py'
+```
+
+测试程序会拒绝存在非 loopback 网卡的运行环境，并固定 DDS domain 为 197；不要把此测试改成 host 网络，也不应挂载任何机器人设备。该测试的通过仅验证 ROS 软件通信链，不代表真实 Go2 已连接或已经完成爬楼测试。
