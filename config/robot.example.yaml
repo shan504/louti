@@ -1,0 +1,12 @@
+# Documentation only. Import the real mount and MID360S JSON before start.
+schema: 1
+network_interface: eth0
+body_from_lidar_file: /project-config/local/body_from_lidar.json
+livox_config_file: /project-config/local/livox.json
+fastlio_config_file: /project-config/fastlio.yaml
+max_vx: 0.20
+max_vy: 0.08
+max_yaw: 0.35
+corridor_radius_m: 0.20
+start_tolerance_m: 0.30
+body_height_m: 0.40

@@ -1,0 +1,18 @@
+# Only source belongs in Git; indoor deployment and calibration are machine-local.
+/runtime/
+/config/local/
+/build/
+/install/
+/log/
+/vendor/
+/.deps/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.bag
+*.db3
+*.mcap
+*.pcd
+*.ply
+*.log
+.env

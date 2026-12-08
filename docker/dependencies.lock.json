@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "verified_on": "2026-12-08",
+  "repositories": [
+    {
+      "name": "fast_lio",
+      "url": "https://github.com/Ericsii/FAST_LIO_ROS2.git",
+      "commit": "2fffc570a25d0df172720bac034fbdb6a13d2162",
+      "directory": "src/fast_lio",
+      "license": "GPL-2.0",
+      "submodules": {"include/ikd-Tree": "e2e3f4e9d3b95a9e66b1ba83dc98d4a05ed8a3c4"}
+    },
+    {
+      "name": "livox_ros_driver2",
+      "url": "https://github.com/Livox-SDK/livox_ros_driver2.git",
+      "commit": "21445540f0d100dc86a7e6df312dd70bbdb4afdf",
+      "directory": "src/livox_ros_driver2",
+      "license": "MIT",
+      "submodules": {}
+    },
+    {
+      "name": "livox_sdk2",
+      "url": "https://github.com/Livox-SDK/Livox-SDK2.git",
+      "commit": "c0796f04c143143899c87a773d9f6b7136453c0b",
+      "directory": "sdk/Livox-SDK2",
+      "license": "MIT",
+      "submodules": {}
+    },
+    {
+      "name": "unitree_ros2",
+      "url": "https://github.com/unitreerobotics/unitree_ros2.git",
+      "commit": "668d1ec5a05d1c38d3306bdca7d59f2ba3581a88",
+      "directory": "sources/unitree_ros2",
+      "license": "BSD-3-Clause",
+      "sparse_paths": ["cyclonedds_ws/src/unitree/unitree_api"],
+      "submodules": {}
+    }
+  ]
+}

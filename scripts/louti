@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+image="${LOUTI_IMAGE:-louti:humble}"
+container="louti-indoor"
+project_label="shan504/louti"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/louti COMMAND [ARG]
+  setup [--no-build]    Create independent runtime directories; build image
+  build                Build louti:humble without changing host/farm software
+  doctor               Read-only host/config checks
+  start                Start indoor sensors, LIO and disarmed command gate
+  record NAME          Record XYZ route interactively in the current LIO session
+  navigate NAME        Run SCAN on that route; keep this terminal open
+  arm                  Request live gate arming (only after route checks pass)
+  disarm               Disable command output and request stopping
+  check                Read one fresh gate/localization/route status (no motion)
+  save-map             Save the current LIO map window; check actual service result
+  status               Show container status and recent logs
+  logs                 Follow indoor logs
+  shell                Open an indoor ROS terminal
+  stop                 Disarm, stop and remove ONLY the labeled indoor container
+
+Hardware import is mandatory before start. See scripts/setup.sh --help.
+Navigation and arming are separate operator actions. Startup never arms motion.
+EOF
+}
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die 'Docker is required; no host changes were made.'
+  docker info >/dev/null 2>&1 || die 'Docker daemon unavailable or access denied.'
+}
+owned_container() {
+  [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$container" 2>/dev/null)" == "$project_label" ]] \
+    || die "Container $container is absent or not labeled as this project."
+}
+running_container() {
+  need_docker
+  owned_container
+  [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]] || die 'Run scripts/louti start first.'
+}
+ros_exec() { docker exec "$container" /usr/local/bin/louti-entrypoint "$@"; }
+route_name() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] \
+    || die 'Route name must be 1–64 ASCII letters/digits/underscore/hyphen; no paths.'
+}
+check_farm() {
+  local names
+  names="$(docker ps --format '{{.Names}}')"
+  if printf '%s\n' "$names" | grep -Eq '^(go2-lio-nav|go2-nav|go2-3d-nav)$'; then
+    die 'A known farm navigation container is running. Stop it normally before starting indoor control.'
+  fi
+}
+check_lidar_ports() {
+  local sockets
+  if ! command -v ss >/dev/null 2>&1; then
+    printf '%s\n' 'UDP precheck unavailable: ss is absent. Any driver bind failure remains fatal; do not run two LiDAR drivers.' >&2
+    return
+  fi
+  if ! sockets="$(ss -H -u -a -n '( sport = :56101 or sport = :56201 or sport = :56301 or sport = :56401 or sport = :56501 )' 2>/dev/null)"; then
+    printf '%s\n' 'UDP precheck unavailable: ss could not inspect sockets. Driver bind failure remains fatal.' >&2
+    return
+  fi
+  if [[ -n "$sockets" ]]; then
+    printf '%s\n' "$sockets" >&2
+    die 'MID360s receive ports are already in use. Stop the existing LiDAR driver normally; no process was stopped here.'
+  fi
+}
+set_armed() {
+  # Check the actual service response; `ros2 service call` itself can exit 0 on rejection.
+  docker exec -i "$container" /usr/local/bin/louti-entrypoint python3 - "$1" <<'PY'
+import sys
+import rclpy
+from std_srvs.srv import SetBool
+rclpy.init()
+node = rclpy.create_node('louti_operator_arm_request')
+try:
+    client = node.create_client(SetBool, '/louti/arm')
+    if not client.wait_for_service(timeout_sec=5.0):
+        raise RuntimeError('Indoor arm service unavailable; no arming occurred.')
+    future = client.call_async(SetBool.Request(data=sys.argv[1] == 'true'))
+    rclpy.spin_until_future_complete(node, future, timeout_sec=5.0)
+    if not future.done() or future.result() is None:
+        raise RuntimeError('Arm request timed out; inspect gate state before proceeding.')
+    result = future.result()
+    print(result.message)
+    if not result.success:
+        raise RuntimeError('Gate rejected the request.')
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+PY
+}
+save_map() {
+  docker exec -i "$container" /usr/local/bin/louti-entrypoint python3 - <<'PY'
+import rclpy
+from std_srvs.srv import Trigger
+rclpy.init()
+node = rclpy.create_node('louti_operator_save_map')
+try:
+    client = node.create_client(Trigger, '/louti/lio/map_save')
+    if not client.wait_for_service(timeout_sec=5.0):
+        raise RuntimeError('LIO map-save service unavailable; nothing was saved.')
+    future = client.call_async(Trigger.Request())
+    rclpy.spin_until_future_complete(node, future, timeout_sec=30.0)
+    if not future.done() or future.result() is None:
+        raise RuntimeError('Map-save outcome is uncertain after timeout. Inspect /runtime/maps before retrying.')
+    result = future.result()
+    print(result.message)
+    if not result.success:
+        raise RuntimeError('LIO rejected map saving; no successful save is claimed.')
+    print('Saved map window directory: /runtime/maps (host: this repository/runtime/maps).')
+    print('This map window is not a relocalization database or a reusable route session.')
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+PY
+}
+live_check() {
+  docker exec -i "$container" /usr/local/bin/louti-entrypoint python3 - <<'PY'
+import time
+import rclpy
+from std_msgs.msg import String
+rclpy.init()
+node = rclpy.create_node('louti_operator_live_check')
+topics = ['/louti/gate_status', '/louti/localization_status', '/louti/route_status']
+received = {}
+subscriptions = []
+try:
+    for topic in topics:
+        subscriptions.append(node.create_subscription(
+            String, topic, lambda msg, name=topic: received.setdefault(name, msg.data), 10))
+    deadline = time.monotonic() + 5.0
+    while len(received) < len(topics) and time.monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=min(.2, max(0., deadline-time.monotonic())))
+    for topic in topics:
+        print(topic + ': ' + received.get(topic, 'NO FRESH STATUS within 5 seconds'))
+    print('This command only reads status; it never arms or changes robot state.')
+    if '/louti/route_status' not in received:
+        print('Route status is absent before navigate starts; it must appear before arming.')
+    if not all(topic in received for topic in topics[:2]):
+        raise RuntimeError('Gate or localization status is missing; inspect container logs.')
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+PY
+}
+
+command="${1:-help}"
+[[ $# -eq 0 ]] || shift
+case "$command" in
+  help|-h|--help) usage ;;
+  setup) exec "$repo_root/scripts/setup.sh" "$@" ;;
+  doctor) [[ $# == 0 ]] || die 'doctor takes no arguments'; exec "$repo_root/scripts/doctor.sh" ;;
+  build)
+    [[ $# == 0 ]] || die 'build takes no arguments'
+    need_docker
+    [[ "${LOUTI_BUILD_JOBS:-2}" =~ ^[1-9][0-9]*$ ]] || die 'LOUTI_BUILD_JOBS must be a positive integer.'
+    docker build --pull --build-arg "BUILD_JOBS=${LOUTI_BUILD_JOBS:-2}" \
+      -t "$image" -f "$repo_root/docker/Dockerfile" "$repo_root"
+    ;;
+  start)
+    [[ $# == 0 ]] || die 'start takes no arguments'
+    need_docker
+    check_farm
+    check_lidar_ports
+    for file in robot.yaml livox.json body_from_lidar.json; do
+      [[ -s "$repo_root/config/local/$file" ]] || die "Missing config/local/$file. Import actual hardware config first."
+    done
+    docker image inspect "$image" >/dev/null 2>&1 || die 'Image absent. Run scripts/louti build.'
+    if docker inspect "$container" >/dev/null 2>&1; then
+      owned_container
+      [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]] || die 'Indoor container already running.'
+      docker rm "$container" >/dev/null
+    fi
+    "$repo_root/scripts/setup.sh" --no-build
+    dds_args=()
+    if [[ -s "$repo_root/config/local/cyclonedds.xml" ]]; then
+      dds_args=(-e CYCLONEDDS_URI=file:///project-config/local/cyclonedds.xml)
+    fi
+    docker run -d --name "$container" --label "io.louti.project=$project_label" \
+      --init --network host --ipc host --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" --stop-signal SIGINT \
+      --log-opt max-size=20m --log-opt max-file=3 \
+      -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+      -e HOME=/runtime/home -e ROS_HOME=/runtime/ros -e ROS_LOG_DIR=/runtime/logs/ros \
+      "${dds_args[@]}" \
+      --mount "type=bind,src=$repo_root/config,dst=/project-config,readonly" \
+      --mount "type=bind,src=$repo_root/runtime,dst=/runtime" \
+      --mount "type=bind,src=$repo_root/runtime/fastlio_logs,dst=/opt/louti_deps/src/fast_lio/Log" \
+      --mount "type=bind,src=$repo_root/runtime/pcd,dst=/opt/louti_deps/src/fast_lio/PCD" \
+      "$image" ros2 launch louti_bringup indoor.launch.py \
+      config_file:=/project-config/local/robot.yaml
+    printf '%s\n' 'Indoor stack started DISARMED. Check scripts/louti logs and record a current-session route.'
+    ;;
+  record)
+    [[ $# == 1 ]] || die 'Usage: scripts/louti record NAME'
+    route_name "$1"
+    running_container
+    [[ ! -e "$repo_root/runtime/routes/$1.yaml" ]] || die 'Route already exists. Choose a new name; existing routes are preserved.'
+    docker exec -it "$container" /usr/local/bin/louti-entrypoint \
+      ros2 run louti_bringup route_recorder --output "/runtime/routes/$1.yaml"
+    ;;
+  navigate)
+    [[ $# == 1 ]] || die 'Usage: scripts/louti navigate NAME'
+    route_name "$1"
+    running_container
+    check_farm
+    [[ -s "$repo_root/runtime/routes/$1.yaml" ]] || die 'Route does not exist; record it in the current LIO session first.'
+    # Lock lives in the container. Different terminals cannot start two controllers.
+    docker exec -it "$container" /usr/local/bin/louti-entrypoint \
+      flock -n -E 75 /runtime/navigation.lock \
+      ros2 launch louti_bringup navigate.launch.py \
+      "route_file:=/runtime/routes/$1.yaml" config_file:=/project-config/local/robot.yaml
+    ;;
+  arm)
+    [[ $# == 0 ]] || die 'arm takes no arguments'
+    running_container
+    check_farm
+    set_armed true
+    ;;
+  disarm)
+    [[ $# == 0 ]] || die 'disarm takes no arguments'
+    running_container
+    set_armed false
+    ;;
+  check)
+    [[ $# == 0 ]] || die 'check takes no arguments'
+    running_container
+    live_check
+    ;;
+  save-map)
+    [[ $# == 0 ]] || die 'save-map takes no arguments'
+    running_container
+    save_map
+    ;;
+  status)
+    [[ $# == 0 ]] || die 'status takes no arguments'
+    need_docker
+    owned_container
+    docker inspect -f 'State={{.State.Status}} Started={{.State.StartedAt}} Exit={{.State.ExitCode}}' "$container"
+    docker logs --tail 20 "$container"
+    ;;
+  logs)
+    [[ $# == 0 ]] || die 'logs takes no arguments'
+    running_container
+    exec docker logs --follow --tail 80 "$container"
+    ;;
+  shell)
+    [[ $# == 0 ]] || die 'shell takes no arguments'
+    running_container
+    exec docker exec -it "$container" /usr/local/bin/louti-entrypoint bash
+    ;;
+  stop)
+    [[ $# == 0 ]] || die 'stop takes no arguments'
+    need_docker
+    owned_container
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
+      if ! set_armed false; then
+        printf '%s\n' 'Disarm service unavailable. Stopping the indoor container; keep physical control of the robot.' >&2
+      fi
+      docker stop --time 10 "$container"
+    fi
+    mkdir -p "$repo_root/runtime/logs"
+    docker logs "$container" > "$repo_root/runtime/logs/container-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
+    docker rm "$container"
+    ;;
+  *) usage >&2; die "Unknown command: $command" ;;
+esac

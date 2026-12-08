@@ -1,0 +1,46 @@
+/**:
+  ros__parameters:
+    feature_extract_enable: false
+    point_filter_num: 2
+    max_iteration: 4
+    filter_size_surf: 0.08
+    filter_size_map: 0.10
+    cube_side_length: 100.0
+    runtime_pos_log_enable: false
+    # Bringup overrides this with the selected session's persistent runtime path.
+    map_file_path: /runtime/maps/lio_window.pcd
+    common:
+      lid_topic: /louti/livox/lidar
+      imu_topic: /louti/livox/imu
+      time_sync_en: false
+      time_offset_lidar_to_imu: 0.0
+    preprocess:
+      lidar_type: 1
+      scan_line: 4
+      blind: 0.35
+      timestamp_unit: 3
+      scan_rate: 20
+    mapping:
+      acc_cov: 0.1
+      gyr_cov: 0.1
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      fov_degree: 360.0
+      det_range: 30.0
+      extrinsic_est_en: false
+      # Upstream MID360 internal LiDAR->IMU calibration; confirm for this MID360S.
+      # p_IMU = extrinsic_R * p_LiDAR + extrinsic_T (metres).
+      # This is NOT the physical Go2 base<-LiDAR mounting transform.
+      extrinsic_T: [-0.011, -0.02329, 0.04412]
+      extrinsic_R: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    publish:
+      path_en: true
+      effect_map_en: false
+      map_en: false
+      scan_publish_en: true
+      dense_publish_en: true
+      scan_bodyframe_pub_en: false
+    pcd_save:
+      # Disable upstream streaming accumulation; our map_save service is independent.
+      pcd_save_en: false
+      interval: -1

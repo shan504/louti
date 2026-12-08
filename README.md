@@ -1,0 +1,121 @@
+# Go2 室内楼梯导航 · louti
+
+基于 SCAN-Planner 的独立室内工程，面向现有 Go2 EDU + Livox MID-360S。D435i 本阶段不参与主定位链路。**农场项目 `shan504/liosam` 只作接口参考，本仓库不修改、加载或挂载农场代码与工作空间。**
+
+此版本完成独立环境和代码集成；真实标定/IP 需从 Go2 只读导入。仓库测试通过不能代表已在你的机器人上验证爬楼。首次路线须由操作者实地确认并示教，底层爬楼运动能力仍由 Go2 当前运动模式提供；本工程不自动切步态或站起。
+
+## 组成
+
+| 部分 | 实现 |
+| --- | --- |
+| 环境 | 独立 `louti:humble` 镜像、`louti-indoor` 容器；不改主机 ROS、农场镜像或服务 |
+| 传感器 | 固定版本官方 MID360S 驱动、SDK2；原始点云和 IMU 使用同一个固定时钟偏移 |
+| 建图定位 | FAST-LIO ROS2；增加重力对齐初始化，避免倾斜雷达造成“楼层倾斜” |
+| 机身位姿 | 真实 `base_link ← LiDAR` 标定与内部 LiDAR→IMU 外参分别组合，不重复变换 |
+| 规划 | 固定版本 SCAN-Planner ROS2 核心；三维关键点序列、三维占据避障 |
+| 控制 | Go2 Sport API，默认禁用；数据过期、控制冲突、路线失配立即锁定停机，恢复数据不自动恢复运动 |
+| 路线 | XYZ **机身中心**位置；绑定当前建图会话，导航不重启 LIO |
+
+代码来源和补丁见 [UPSTREAM.md](UPSTREAM.md)、[LIO_NOTES.md](docs/LIO_NOTES.md)、[SCAN_PATCHES.md](docs/SCAN_PATCHES.md)。
+
+## 在 Go2 上安装（只做一次）
+
+使用同一台已有 Docker 的 Go2。选择新的目录；不要在农场目录中执行。
+
+```bash
+cd ~
+git clone https://github.com/shan504/louti.git go2_indoor_louti
+cd ~/go2_indoor_louti
+bash scripts/setup.sh
+```
+
+镜像第一次会下载 Humble、固定版本源码并编译，网络或机载算力较慢时需要较长时间，建议测试前完成。可用 `LOUTI_BUILD_JOBS=1 scripts/louti build` 降低编译内存。不会自动安装 Docker、升级主机包或修改 `.bashrc`。
+
+然后只读复制现有硬件配置。`--livox-config` 必须替换成**当前实机驱动实际使用的 MID360S JSON 文件路径**，不能用本仓库示例 IP；网卡也使用实际连 Go2 的网卡。
+
+```bash
+python3 scripts/import_hardware.py \
+  --body-from-lidar ~/.config/go2/body_from_lidar.json \
+  --livox-config /实际路径/MID360S配置.json \
+  --network-interface eth0
+scripts/louti doctor
+```
+
+源文件只读，新副本在 `config/local/`，不上传 GitHub。重复导入会拒绝覆盖已有配置。驱动必须输出原始雷达坐标，导入器拒绝非零驱动外参。安装内参沿用同设备原工程与上游一致的 LiDAR→IMU 杠杆臂，见 `config/fastlio.yaml`；它与机身安装标定不是同一个变换。
+
+## 当天测试流程
+
+先按原工程正常流程停止农场运行任务与旧雷达驱动，保留其文件、容器镜像和服务配置。不要同时运行两个运动控制来源。Go2 保持可随时用遥控器接管，先在平地确认方向与停机，再测试一段楼梯。
+
+**1. 启动建图，静止等待初始化。**
+
+```bash
+cd ~/go2_indoor_louti
+scripts/louti start
+scripts/louti logs
+# 另一个终端可汇总查看状态
+scripts/louti check
+```
+
+此时不会发送运动命令。可在另一个终端用 `scripts/louti shell` 进入独立 ROS 环境检查：
+
+```bash
+ros2 topic hz /louti/body_odom
+ros2 topic echo /louti/localization_status --once
+ros2 topic echo /louti/gate_status --once
+```
+
+`localization_status` 应为 `ready`；gate 尚无路线时不能启用属于正常情况。确认三维点云和机身方向、上楼时高度变化正确。传感器时钟故障需排除原因后重启建图并重新录路线。
+
+**2. 遥控示教并记录路线。**
+
+```bash
+scripts/louti record stairs01
+```
+
+在起点按 Enter 记录第一点；遥控前进，每隔约 0.3–0.5 m、楼梯入口/出口和转向平台记录一点。相邻点不得超过 1.5 m。`u` 撤销，`q` 保存。记录的是实时机身高度，不要手工统一改成楼层地面高度。
+
+记录后**保持 `louti-indoor` 和 LIO 运行**，遥控回到第一个点附近。当前版本不包含旧地图重定位：重启 LIO 后旧路线会被拒绝，不能通过改 session_id 绕过。
+
+**3. 启动路线规划，再启用运动。**
+
+终端 A（保持运行）：
+
+```bash
+scripts/louti navigate stairs01
+```
+
+终端 B：
+
+```bash
+scripts/louti arm
+```
+
+`arm` 只有在当前路线、实时位姿/点云/时钟、控制命令和机器人 DDS 接口均有效且无其他控制来源时才成功。默认速度上限前进 0.20 m/s、横移 0.08 m/s、偏航 0.35 rad/s；这些是初测配置，不是已测最优参数。故障会锁定禁用，需要先查看原因，再明确重新启用。
+
+**4. 保存当前地图窗口并停止。**
+
+```bash
+scripts/louti disarm
+scripts/louti save-map
+# 结束当天建图时再执行；这会结束当前路线坐标会话
+scripts/louti stop
+```
+
+中止导航终端也会使命令超时并停机；物理遥控接管仍应始终可用。
+
+## 范围与当前限制
+
+- SCAN 的未知空间不是完整的负障碍/悬崖检测。路线走廊约束能限制明显偏离，但不证明楼梯边沿有足端支撑；首次只测已检查、已示教的路线，禁止任意向未知楼梯区域点击目标。
+- 这是实时 LIO + SCAN + 同会话路线版本，不声称已实现多层全局回环、跨次重定位或完整足端规划。地图保存为当前 FAST-LIO 局部窗口，不等于完整全楼地图。
+- 驱动和运动网络最终共用同一台 Go2，软件项目独立不代表能同时抢占雷达 UDP 端口或 Sport API。
+- CI 验证 x86_64 Humble 编译及无硬件 ROS 测试；arm64/实际网卡、SDK 停机响应、标定精度和楼梯通过率需实机验证。
+
+## 开发验证
+
+```bash
+python3 -m unittest discover -s tests -v
+bash -n scripts/louti scripts/setup.sh scripts/doctor.sh docker/entrypoint.sh
+```
+
+[GitHub Actions](https://github.com/shan504/louti/actions) 另执行完整 Humble 镜像构建和隔离 ROS 控制器/规划器测试。测试不启动真实运动桥接。所有室内地图、路线和日志写入 `runtime/`；真实硬件配置只写入 `config/local/`。

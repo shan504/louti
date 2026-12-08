@@ -1,0 +1,100 @@
+name: Indoor Go2 validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: louti-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-and-shell:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pure Python test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeigen3-dev
+          python3 -m pip install 'numpy>=1.24,<3' 'PyYAML>=6,<7'
+      - name: Check shell syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' script; do
+            bash -n "$script"
+          done < <(find scripts docker -type f -name '*.sh' -print0)
+      - name: Run pure Python regression tests
+        env:
+          PYTHONPATH: src/louti_bringup
+        run: |
+          python3 - <<'PY'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover('tests', pattern='test_*.py')
+          if suite.countTestCases() == 0:
+              raise SystemExit('No pure Python tests were discovered')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() else 1)
+          PY
+
+  ros-humble-build-and-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build independent Humble runtime with tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --progress=plain \
+            --build-arg BUILD_JOBS=2 --build-arg BUILD_TESTING=ON \
+            --tag louti:ci --file docker/Dockerfile . 2>&1 | tee docker-build.log
+      - name: Run isolated ROS planner and controller tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No host networking, devices, farm mounts, SDK or actuator nodes.
+          # These tests publish only to an isolated, local ROS test graph.
+          docker run --name louti-ci-tests --network none \
+            --env ROS_DOMAIN_ID=197 --env ROS_LOCALHOST_ONLY=1 \
+            --env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+            --env HOME=/tmp/louti-home --env ROS_HOME=/tmp/louti-ros \
+            --env ROS_LOG_DIR=/tmp/louti-ros/log \
+            --workdir /opt/louti louti:ci bash -eo pipefail -c '
+              mkdir -p "$HOME" "$ROS_LOG_DIR"
+              colcon test --base-paths /opt/louti/src \
+                --packages-select scan_planner --executor sequential \
+                --event-handlers console_direct+ \
+                --ctest-args -R "test_(controller_watchdog|planner_startup|waypoint_parameters)" \
+                  --output-on-failure --no-tests=error
+              colcon test-result --test-result-base /opt/louti/build --verbose
+              python3 /opt/louti/tests/ros_gate_smoke.py
+            ' 2>&1 | tee ros-tests.log
+      - name: Collect ROS test reports
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p ci-results
+          if docker container inspect louti-ci-tests >/dev/null 2>&1; then
+            docker cp louti-ci-tests:/opt/louti/build/scan_planner/test_results ci-results/ || true
+            docker cp louti-ci-tests:/opt/louti/log ci-results/colcon-log || true
+            docker rm -f louti-ci-tests >/dev/null
+          fi
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: louti-humble-validation
+          path: |
+            docker-build.log
+            ros-tests.log
+            ci-results/
+          if-no-files-found: warn
+          retention-days: 7
