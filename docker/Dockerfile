@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-matplotlib python3-pytest \
     libeigen3-dev libpcl-dev libarmadillo-dev libapr1-dev \
     ros-humble-ament-cmake-auto ros-humble-rosidl-default-generators \
+    ros-humble-rosidl-generator-dds-idl \
     ros-humble-rclcpp-components \
     ros-humble-ament-cmake-gtest ros-humble-launch-testing-ament-cmake \
     ros-humble-ament-lint-auto ros-humble-ament-lint-common \

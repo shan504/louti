@@ -35,6 +35,35 @@ accepted timestamps intentionally remain a replay barrier.
 Valid replanning still replaces the active spline. Completion now drops the
 active spline instead of continuing to correct endpoint error indefinitely.
 The controller tracks XY and yaw; it does not implement a stair-climbing gait.
+Controller completion nevertheless checks measured 3D proximity, so matching XY
+on a different stair height does not count as endpoint arrival.
+
+## Execution permission and measured waypoint progress
+
+Both planner and controller accept `require_execution_enabled` (default false
+for upstream compatibility) and `execution_enabled_timeout_sec` (default 0.5).
+The indoor launch enables this requirement and remaps their relative
+`execution_enabled` Bool subscription to the actuator gate's `/louti/armed`
+heartbeat. Missing, false or stale permission freezes the FSM without consuming
+waypoints. The controller continuously publishes zero Twist and frozen=true,
+so pre-arm readiness checks do not deadlock while motion remains disabled.
+Plans received while disabled are discarded. Every new arming epoch requires a
+newly timestamped plan; a delayed pre-arm plan cannot be replayed.
+
+The FSM uses fresh measured 3D odometry within `fsm.waypoint_tolerance` (default
+0.12 m) to advance or finish preset waypoints. Nominal spline duration no longer
+proves arrival: expiration replans the same taught coordinate from measured
+pose. Disarm preserves the current waypoint; rearm discards the old local path
+and replans from the latest pose. An occupied taught target is retained rather
+than silently replaced by a nearby point. Final measured arrival publishes an
+explicit stationary hold trajectory before route completion. `fsm.odom_timeout_sec`
+(default 0.3 s) guards both source timestamp and monotonic receipt age.
+
+The manager's formerly hardcoded 0.2 m minimum planning distance is now
+`manager.min_plan_distance` (default 0.02 m), validated to be below the preset
+waypoint arrival tolerance. This avoids a dead zone between the tighter arrival
+tolerance and the old minimum planning distance. The indoor controller uses a
+smaller endpoint tolerance than the FSM.
 
 ## Extrinsic parameters
 
@@ -69,5 +98,11 @@ unexplored stair traversal or drop-off safety from collision-free occupancy.
 no restart from odometry alone, finite trajectory lifetime, malformed knots,
 NaN values and stale/reordered trajectory rejection. It does not load a Unitree
 bridge. It is registered as a `launch_testing` test in the package CMake file.
+`test/test_gate_route.py` additionally exercises the actual gated FSM and
+controller with a synthetic, initially empty occupancy map. It checks disabled
+waiting, stationary robot behavior across trajectory durations, 3D arrival,
+disarm/rearm, heartbeat loss, explicit final hold, and visualization frame
+consistency. No robot or real terrain is represented in this regression.
+
 ROS execution/build results must be reported separately from this test's
 existence; creating a test is not evidence that the robot has been validated.

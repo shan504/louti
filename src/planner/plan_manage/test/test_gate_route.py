@@ -16,6 +16,7 @@ from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 from scan_planner_msgs.msg import Bspline
 from std_msgs.msg import Bool
+from visualization_msgs.msg import Marker
 
 
 @pytest.mark.launch_test
@@ -32,6 +33,7 @@ def generate_test_description():
         'require_execution_enabled': True,
         'execution_enabled_timeout_sec': 0.3,
         'grid_map.resolution': 0.1,
+        'grid_map.frame_id': 'gate_test_world',
         'grid_map.sliding_map_size_x': 4.0,
         'grid_map.sliding_map_size_y': 4.0,
         'grid_map.sliding_map_size_z': 3.0,
@@ -51,7 +53,7 @@ def generate_test_description():
             'odom_timeout_sec': 0.3,
             'max_control_gap_sec': 0.5,
             'finish_dist': 0.08,
-            'expected_odom_frame': 'world',
+            'expected_odom_frame': 'gate_test_world',
         }], output='screen')
     return (launch.LaunchDescription([
         planner, controller, launch_testing.actions.ReadyToTest()]),
@@ -66,9 +68,10 @@ class TestGateAndMeasuredRoute(unittest.TestCase):
         prefix = '/gate_route_test/'
         cls.odom_pub = cls.node.create_publisher(Odometry, prefix + 'body_pose', qos_profile_sensor_data)
         cls.arm_pub = cls.node.create_publisher(Bool, prefix + 'execution_enabled', 10)
-        cls.splines, cls.commands = [], []
+        cls.splines, cls.commands, cls.markers = [], [], []
         cls.spline_sub = cls.node.create_subscription(Bspline, prefix + 'planning/bspline', cls.splines.append, 10)
         cls.command_sub = cls.node.create_subscription(Twist, prefix + 'cmd_vel', cls.commands.append, 10)
+        cls.marker_sub = cls.node.create_subscription(Marker, prefix + 'goal_point', cls.markers.append, 10)
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             rclpy.spin_once(cls.node, timeout_sec=0.02)
@@ -87,7 +90,7 @@ class TestGateAndMeasuredRoute(unittest.TestCase):
         while time.monotonic() < deadline:
             msg = Odometry()
             msg.header.stamp = self.node.get_clock().now().to_msg()
-            msg.header.frame_id = 'world'
+            msg.header.frame_id = 'gate_test_world'
             msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z = position
             msg.pose.pose.orientation.w = 1.0
             self.odom_pub.publish(msg)
@@ -114,6 +117,8 @@ class TestGateAndMeasuredRoute(unittest.TestCase):
 
         self.pump(3.0, enabled=True)
         self.assert_first_target_only(self.splines)
+        self.assertTrue(self.markers)
+        self.assertTrue(all(m.header.frame_id == 'gate_test_world' for m in self.markers))
 
         # XY proximity alone is not stair arrival: Z still differs by 0.3 m.
         self.splines.clear()
