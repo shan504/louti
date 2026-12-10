@@ -24,60 +24,30 @@ class SurveyReplay:
     length_before_cleanup_m: float = 0.
 
 
-def _height_returning_pocket(section, residual, forward, incoming, outgoing):
-    """A bounded retreat with height bobbing that rejoins the same stair run.
-
-    Unlike the flat-pocket case, a real height gain must not be erased: the
-    rejoin is within 6 cm of entry height and both approach and departure keep
-    the same ascent/descent sign. A new flight, a lateral landing turn and a
-    monotone riser do not satisfy this pattern. Distances are local to entry,
-    not global X/Y signs. This is geometric cleanup, not proof of clearance.
-    """
-    local = section-section[0]
-    lateral = local[:, :2] @ np.array([-forward[1], forward[0]])
-    along = local[:, :2] @ forward
-    onward = float(np.linalg.norm(outgoing[:2]))
-    return bool(
-        .08 <= np.ptp(section[:, 2]) <= .18
-        and abs(local[-1, 2]) <= .06
-        and np.min(along) >= -.22
-        and np.max(np.abs(lateral)) <= .08
-        and np.max(np.linalg.norm(residual, axis=1)) <= .22
-        and np.max(np.abs(residual[:, 2])) <= .12
-        and abs(incoming[2]) >= .005 and abs(outgoing[2]) >= .005
-        and incoming[2]*outgoing[2] > 0.
-        and onward >= .005
-        and float(outgoing[:2] @ forward)/onward >= math.cos(math.pi/4))
-
-
 def _forward_local_backtracks(points):
     """Replace a small reverse-and-rejoin pocket, never a whole return leg.
 
     Work on the bounded, resampled polyline so a long subsequent straight cannot
     hide the first forward rejoin. Require consistent incoming/onward direction,
-    Flat pockets retain the original <=60 cm arc / 12 cm chord / 4 cm height /
-    2 cm vertical-error bounds. A height-returning pocket has <=80 cm arc and
-    the additional bounds in _height_returning_pocket. A normal corner, riser
-    or larger detour remains; only the FIRST forward rejoin is considered.
+    <=60 cm local arc, <=12 cm chord deviation, <=4 cm total height change and
+    <=2 cm vertical chord error. A normal corner, riser or larger detour remains.
     Accepted pockets are disjoint: do not repeatedly simplify a replacement.
     """
     arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
     kept, removed, i = [0], 0, 1
     while i < len(points)-1:
         kept.append(i)
-        incoming = points[i]-points[kept[-2]]
-        norm = float(np.linalg.norm(incoming[:2]))
+        incoming = points[i, :2]-points[kept[-2], :2]
+        norm = float(np.linalg.norm(incoming))
         chosen = None
         if norm >= .005:
-            forward = incoming[:2]/norm
+            forward = incoming/norm
             if float((points[i+1, :2]-points[i, :2]) @ forward) < -1e-6:
                 for j in range(i+2, len(points)):
-                    local_arc = arc[j]-arc[i]
-                    if local_arc > .80:
+                    if arc[j]-arc[i] > .60:
                         break
                     section = points[i:j+1]
-                    height_range = np.ptp(section[:, 2])
-                    if height_range > .18:
+                    if np.ptp(section[:, 2]) > .04:
                         break
                     delta = points[j]-points[i]
                     advance = float(delta[:2] @ forward)
@@ -89,12 +59,9 @@ def _forward_local_backtracks(points):
                     square = float(delta @ delta)
                     fraction = np.clip((section-points[i]) @ delta/square, 0., 1.)
                     residual = section-(points[i]+fraction[:, None]*delta)
-                    flat = (local_arc <= .60 and height_range <= .04
+                    if (advance/horizontal >= math.cos(math.pi/4)
                             and np.max(np.linalg.norm(residual, axis=1)) <= .12
-                            and np.max(np.abs(residual[:, 2])) <= .02)
-                    height_return = (j+1 < len(points) and _height_returning_pocket(
-                        section, residual, forward, incoming, points[j+1]-points[j]))
-                    if advance/horizontal >= math.cos(math.pi/4) and (flat or height_return):
+                            and np.max(np.abs(residual[:, 2])) <= .02):
                         chosen = j
                     break
         if chosen is None:

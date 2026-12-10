@@ -6,6 +6,7 @@ from pathlib import Path
 
 from louti_bringup.patrol_map import PatrolMap
 from louti_bringup.taught_route import load_replay_route
+from louti_bringup.route_repairs import ROUTE_NAME, PATCH_LABEL
 
 
 def main():
@@ -20,6 +21,8 @@ def main():
     replay = load_replay_route(saved, args.route)
     if args.route:
         print(f'本次复走使用新录轨迹：{args.route.name}；保存地图不变。', flush=True)
+        if args.route.stem == ROUTE_NAME:
+            print(PATCH_LABEL, flush=True)
         alignment = json.loads(args.route.read_text()).get('recording_alignment')
         if alignment:
             print(f'录制坐标：起点地图锚定＋连续 LIO；沿途地图未确认 {alignment["map_unconfirmed_samples"]} 帧。'
@@ -28,8 +31,7 @@ def main():
     print(f'局部短折返已合并：{replay.small_backtracks_removed} 处；'
           f'整理前 {replay.length_before_cleanup_m:.2f} 米 → 执行 {replay.length_m:.2f} 米。', flush=True)
     print(f'起点 XYZ：{replay.points[0].round(3).tolist()}；终点 XYZ：{replay.points[-1].round(3).tolist()}。', flush=True)
-    print('短折返整理：平面回摆＋带高度往返的局部回摆；保留起终点、正常转弯及楼梯净高差。', flush=True)
-    print('中间不设停留点；此检查未启动运动。', flush=True)
+    print('保留原始先后顺序与楼梯高度，中间不设停留点；此检查未启动运动。', flush=True)
 
 
 if __name__ == '__main__':
