@@ -6,7 +6,6 @@ from pathlib import Path
 
 from louti_bringup.patrol_map import PatrolMap
 from louti_bringup.taught_route import load_replay_route
-from louti_bringup.route_repairs import ROUTE_NAME, PATCH_LABEL
 
 
 def main():
@@ -21,8 +20,6 @@ def main():
     replay = load_replay_route(saved, args.route)
     if args.route:
         print(f'本次复走使用新录轨迹：{args.route.name}；保存地图不变。', flush=True)
-        if args.route.stem == ROUTE_NAME:
-            print(PATCH_LABEL, flush=True)
         alignment = json.loads(args.route.read_text()).get('recording_alignment')
         if alignment:
             print(f'录制坐标：起点地图锚定＋连续 LIO；沿途地图未确认 {alignment["map_unconfirmed_samples"]} 帧。'

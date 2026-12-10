@@ -185,9 +185,7 @@ def load_replay_route(map_object, path=None):
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 100_000_000:
         raise ValueError('新轨迹文件不存在或无效；不会使用旧轨迹')
-    replay = replay_from_record(map_object, json.loads(path.read_text()))
-    from .route_repairs import apply_reviewed_route_repair
-    return apply_reviewed_route_repair(replay, path.stem)
+    return replay_from_record(map_object, json.loads(path.read_text()))
 
 
 def check_start(map_object, position, orientation):
