@@ -85,7 +85,11 @@ class BodySettling:
             elapsed = mono_now - self.last_receipt
             if elapsed < 0:
                 return self._fail('Body odometry monotonic receipt clock moved backwards')
-            if elapsed > self.max_age or ros_now - self.last_stamp > self.max_age:
+            # The incoming pose has already passed its own source-age check.
+            # Re-aging the replaced pose here reset the settling window on
+            # every 10 Hz update near the age limit, despite fresh arrivals.
+            # Keep actual receipt/source sequence gaps and heartbeat expiry.
+            if elapsed > self.max_age or stamp - self.last_stamp > self.max_age:
                 self._reset('LIO odometry gap; waiting for fresh consecutive samples')
         if self.window_started is None:
             self.window_started = mono_now

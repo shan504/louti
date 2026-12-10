@@ -118,11 +118,13 @@ class PatrolConsole:
         errors = mission.get('start_blockers')
         if isinstance(errors, list) and errors:
             return '；'.join(clean(item) for item in errors)
-        for key in ('start_blocked_reason', 'last_operator_error', 'operator_error'):
-            if mission.get(key):
-                return clean(mission[key])
+        if mission.get('start_blocked_reason'):
+            return clean(mission['start_blocked_reason'])
         if mission.get('can_start') is True:
             return '预检就绪，等待明确的开始操作'
+        for key in ('last_operator_error', 'operator_error'):
+            if mission.get(key):
+                return clean(mission[key])
         return clean(mission.get('reason', '尚未就绪；等待状态说明'))
 
     def rows(self, now):
@@ -173,6 +175,13 @@ class PatrolConsole:
             age = self.age(key, now)
             ages.append(label+('无数据' if age is None else f'{age:.1f}s'))
         line = '心跳｜'+self.rows(now)['mission']+'｜'+self.blockers(now)+'｜接收年龄 '+', '.join(ages)
+        mission = self.data('mission')
+        source_age = mission.get('odom_source_age_sec')
+        receipt_age = mission.get('odom_receipt_age_sec')
+        limit = mission.get('odom_timeout_sec')
+        if self.fresh('mission', now) and all(isinstance(v, (int, float))
+                                            for v in (source_age, receipt_age, limit)):
+            line += f'｜机身位姿源龄 {source_age:.3f}s / 门限 {limit:.3f}s；位姿收包间隔 {receipt_age:.3f}s'
         if self.data('mission').get('execution_mode') == 'replay':
             replay, gate = self.data('replay'), self.data('gate')
             planned = command_text(replay.get('command')) if self.fresh('replay', now) else '过期/未收到'

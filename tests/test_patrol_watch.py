@@ -46,6 +46,17 @@ class PatrolWatchTests(unittest.TestCase):
         state.update('sensor_valid', 'true', 1.)
         self.assertIn('格式错误', state.rows(1.)['sensor'])
 
+    def test_recovered_readiness_does_not_reuse_an_old_rejected_start(self):
+        state = watch.PatrolConsole()
+        rejected = {'seq':2, 'command':'start', 'accepted':False, 'message':'旧的定位超时'}
+        state.update('mission', {'phase':'idle', 'can_start':True, 'start_blockers':[],
+            'last_operator_error':'旧的定位超时', 'last_command':rejected,
+            'odom_source_age_sec':.535, 'odom_receipt_age_sec':.02, 'odom_timeout_sec':.7}, 1.)
+        self.assertEqual(state.blockers(1.), '预检就绪，等待明确的开始操作')
+        self.assertIn('开始被拒绝：旧的定位超时', state.ack())
+        self.assertIn('机身位姿源龄 0.535s / 门限 0.700s', state.heartbeat(1.))
+        self.assertNotIn('机身位姿源龄', state.heartbeat(4.))
+
     def test_active_mission_and_fault_reason_take_priority_over_start_blockers(self):
         state = watch.PatrolConsole()
         for phase, label in (('running','正在巡检'), ('aligning','正在对齐朝向'),

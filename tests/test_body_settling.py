@@ -94,14 +94,28 @@ class BodySettlingTests(unittest.TestCase):
         self.assertTrue(self.sample(clock, 1.22))
         self.assertEqual(clock.good, 1)
 
-    def test_callback_detects_source_expiry_missed_by_health_timer(self):
+    def test_fresh_replacement_does_not_recheck_the_replaced_pose_age(self):
         clock = self.ready()
-        # The previous stamp is 1000.9; this arrives .21 s later with a fresh
-        # new stamp, but the old source already expired between callbacks.
+        # At receipt the old pose age is .31 s; the new pose is only .10 s
+        # old, with both receipt and source intervals within the .30 s limit.
         self.assertTrue(self.sample(clock, 1.21))
         self.assertFalse(clock.fault)
-        self.assertFalse(clock.ready)
-        self.assertEqual(clock.good, 1)
+        self.assertTrue(clock.ready)
+        self.assertEqual(clock.good, 22)
+
+    def test_valid_continuous_arrivals_near_budget_can_finish_settling(self):
+        clock = BodySettling()
+        for i in range(21):
+            t = i*.05
+            self.assertTrue(self.sample(clock, t, age=.29))
+            if i >= 20:
+                self.assertTrue(clock.healthy(1000+t, 100+t, True))
+        self.assertTrue(clock.ready)
+        self.assertEqual(clock.generation, 0)
+        self.assertAlmostEqual(clock.last_stamp, 1000.71)
+        # This change does not waive the CURRENT pose's absolute age limit.
+        self.assertFalse(clock.healthy(1001.011, 101.011, True))
+        self.assertIn('age=0.301s', clock.reason)
 
     def test_runtime_missing_clock_heartbeat_is_temporary(self):
         clock = self.ready()

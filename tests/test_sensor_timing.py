@@ -34,7 +34,7 @@ def mission_method(name):
 class SensorTimingTests(unittest.TestCase):
     def test_profiles_are_bounded_and_other_modes_are_unchanged(self):
         replay = sensor_timing('replay')
-        self.assertEqual((replay.odom, replay.cloud, replay.map_cloud), (.5, .7, .7))
+        self.assertEqual((replay.odom, replay.cloud, replay.map_cloud), (.7, .9, .9))
         self.assertEqual(sensor_timing(), sensor_timing('patrol'))
         self.assertEqual(sensor_timing().odom, .3)
         self.assertEqual(sensor_timing().cloud, .5)
@@ -70,26 +70,27 @@ class SensorTimingTests(unittest.TestCase):
 
     def test_ten_hz_delayed_lio_stays_ready_but_dropped_stream_expires(self):
         timing = sensor_timing('replay')
-        clock = BodySettling(max_age=timing.odom)
-        for i in range(31):
-            t = i*.1
-            # 350 ms processing plus up to 90 ms scan cadence was rejected by
-            # the old 300 ms policy even when source stamps kept advancing.
-            self.assertTrue(clock.observe(1000+t-.35, 1000+t, 100+t, True))
-            valid = clock.healthy(1000+t+.09, 100+t+.09, True)
-            if i >= 20:
-                self.assertTrue(valid, clock.reason)
-        self.assertAlmostEqual(clock.last_stamp, 1002.65)
-        self.assertFalse(clock.healthy(1003.151, 103.151, True))
-        self.assertIn('age=0.501s', clock.reason)
-        self.assertIn('limit=0.500s', clock.reason)
-        self.assertFalse(clock.ready)
+        for delay in (.35, .45, .535, .61):
+            with self.subTest(delay=delay):
+                clock = BodySettling(max_age=timing.odom)
+                for i in range(31):
+                    t = i*.1
+                    self.assertTrue(clock.observe(1000+t-delay, 1000+t, 100+t, True))
+                    valid = clock.healthy(1000+t+.08, 100+t+.08, True)
+                    if i >= 20:
+                        self.assertTrue(valid, clock.reason)
+                self.assertAlmostEqual(clock.last_stamp, 1003.-delay)
+                expiry = 3.-delay+timing.odom+.001
+                self.assertFalse(clock.healthy(1000+expiry, 100+expiry, True))
+                self.assertIn('age=0.701s', clock.reason)
+                self.assertIn('limit=0.700s', clock.reason)
+                self.assertFalse(clock.ready)
 
     def test_gate_accepts_bounded_source_delay_without_extending_command_watchdog(self):
         timing = sensor_timing('replay')
         gate = SafetyGate(Limits(odom_timeout=timing.odom, cloud_timeout=timing.cloud))
-        def refresh(now, odom_age=.42):
-            for name, age in [('odom', odom_age), ('cloud', .62), ('route', 0.), ('localization', 0.)]:
+        def refresh(now, odom_age=.63):
+            for name, age in [('odom', odom_age), ('cloud', .82), ('route', 0.), ('localization', 0.)]:
                 gate.update_sensor(name, now-age, True)
         refresh(10.)
         gate.update_command(10., 0., 0., 0.)
@@ -101,7 +102,7 @@ class SensorTimingTests(unittest.TestCase):
         self.assertEqual(gate.step(10.28).kind, 'stop')
         self.assertEqual(gate.reason, 'stale command')
         gate = SafetyGate(Limits(odom_timeout=timing.odom, cloud_timeout=timing.cloud))
-        refresh(20., odom_age=.501)
+        refresh(20., odom_age=.701)
         self.assertFalse(gate.arm(20.)[0])
         self.assertEqual(gate.blocking_reason(20.), 'stale odom')
 
@@ -109,20 +110,20 @@ class SensorTimingTests(unittest.TestCase):
         timing = sensor_timing('replay')
         tracker = AlignmentTracker(seed=np.eye(4), matrix=np.eye(4), session='s',
                                    valid=True, locked=True, accepted_at=10., reason='ready')
-        self.assertTrue(tracker.current(10.1, cloud_age=.62, odom_age=.42, live_valid=True,
+        self.assertTrue(tracker.current(10.1, cloud_age=.82, odom_age=.63, live_valid=True,
                                        odom_timeout=timing.odom, cloud_timeout=timing.map_cloud))
         state = operator_feedback(tracker, SeedReceipt(), 10.1, valid=True,
-            body_present=True, live_valid=True, cloud_age=.62, odom_age=.42,
+            body_present=True, live_valid=True, cloud_age=.82, odom_age=.63,
             registration_running=False, odom_timeout=timing.odom, cloud_timeout=timing.map_cloud)
         self.assertEqual(state['waiting_for'], [])
-        self.assertFalse(tracker.current(10.2, cloud_age=.1, odom_age=.501, live_valid=True,
+        self.assertFalse(tracker.current(10.2, cloud_age=.1, odom_age=.701, live_valid=True,
                                         odom_timeout=timing.odom, cloud_timeout=timing.map_cloud))
         self.assertFalse(tracker.valid)
 
     def test_future_clock_and_receipt_silence_remain_invalid(self):
-        for source, receipt in [(-.101, .01), (.501, .01), (.1, .501), (math.nan, .01)]:
+        for source, receipt in [(-.101, .01), (.701, .01), (.1, .701), (math.nan, .01)]:
             self.assertTrue(odometry_problem(source, receipt, sensor_timing('replay').odom))
-        self.assertEqual(odometry_problem(.42, .1, .5), '')
+        self.assertEqual(odometry_problem(.63, .1, .7), '')
 
     def test_real_mission_healthy_and_diagnostic_share_replay_budget(self):
         node = SimpleNamespace(timing=sensor_timing('replay'), pose=np.eye(4), alignment=np.eye(4),
@@ -130,11 +131,11 @@ class SensorTimingTests(unittest.TestCase):
             alignment_rx=10., map_valid_rx=10., body_valid_rx=10., map_status_rx=10.,
             map=SimpleNamespace(map_id='map-A'), map_status={'map_id':'map-A', 'session_id':'s'},
             body_status='ready', body_status_rx=10.,
-            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100.42e9))))
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100.63e9))))
         self.assertTrue(mission_method('healthy')(node, 10.1))
         node.timing = sensor_timing('mapping')
         self.assertFalse(mission_method('healthy')(node, 10.1))
-        self.assertIn('age=0.420s', mission_method('health_reason')(node, 10.1))
+        self.assertIn('age=0.630s', mission_method('health_reason')(node, 10.1))
         node.timing = sensor_timing('replay')
         node.body_valid = False
         self.assertFalse(mission_method('healthy')(node, 10.1))

@@ -220,7 +220,7 @@ def main():
                 'Follower emitted nonzero command after stop/arrival'
 
         try:
-            start_case('continuous', source_delay=.35)
+            start_case('continuous', source_delay=.535)
             begin_private_execution()
             probe.advance = True
             spin_until(lambda: probe.status.get('completed') is True, 8., 'Replay did not finish ordered route')

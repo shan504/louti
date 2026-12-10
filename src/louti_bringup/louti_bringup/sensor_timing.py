@@ -11,10 +11,13 @@ class SensorTiming:
 
 def sensor_timing(profile='mapping'):
     if profile == 'replay':
-        # 10 Hz replay needs room for scan processing and one scan interval.
-        # Cloud decoding/obstacle checking runs at 5 Hz. Command/permission
-        # watchdogs and the 0.1 s future tolerance remain independent.
-        return SensorTiming(odom=.50, cloud=.70, map_cloud=.70)
+        # Field replay repeatedly reached 0.528--0.535 s at the odom watchdog.
+        # Budget 0.70 s for this observed processing latency + 10 Hz cadence;
+        # cloud workers run at 5 Hz and have one additional 0.20 s interval.
+        # This is a bounded project budget, not an upstream accuracy setting.
+        # Raw stream/command/permission watchdogs and future tolerance stay
+        # independent. Never substitute receipt time for the source stamp.
+        return SensorTiming(odom=.70, cloud=.90, map_cloud=.90)
     if profile in ('mapping', 'patrol'):
         return SensorTiming()
     raise ValueError('Unknown sensor timing profile: '+str(profile))

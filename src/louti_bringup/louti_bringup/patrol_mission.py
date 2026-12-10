@@ -737,11 +737,18 @@ def main(args=None):
                       'running': '正在巡检', 'aligning': '正在对齐朝向', 'paused': '已暂停',
                       'fault': '故障停止', 'completed': '巡检完成'}
             label = phases.get(self.mission.phase, self.mission.phase)
-            primary = (self.mission.reason if self.mission.phase == 'fault' else
-                       self.feedback.error or (self.mission.reason if self.mission.active else
-                       ('；'.join(blockers[:2]) if blockers else self.mission.reason)))
+            can_start = not blockers and bool(self.healthy(now))
+            # Rejected clicks remain in the acknowledgement history. They
+            # must not override live readiness after localization recovers.
+            primary = (self.mission.reason if self.mission.active or self.mission.phase == 'fault' else
+                       '；'.join(blockers[:2]) if blockers else
+                       '预检就绪，等待明确的开始操作' if can_start else
+                       self.mission.reason)
             state.update(localization_valid=bool(self.healthy(now)),
                          odom_timeout_sec=self.timing.odom,
+                         odom_source_age_sec=(self.get_clock().now().nanoseconds*1e-9-self.pose_stamp
+                                              if self.pose is not None else None),
+                         odom_receipt_age_sec=(now-self.pose_rx if self.pose is not None else None),
                          execution_mode=self.execution_mode,
                          replay_length_m=self.replay.length_m if self.replay is not None else None,
                          replay_ready=self.replay_ready(now)[0] if self.replay is not None else None,
@@ -751,7 +758,7 @@ def main(args=None):
                          ready_to_arm=bool(self.gate_status.get('ready_to_arm', False)),
                          phase_label=label,
                          summary=f'{label}｜已完成 {self.mission.index}/{len(self.mission.goals)} 点｜{primary}',
-                         can_start=not blockers and bool(self.healthy(now)),
+                         can_start=can_start,
                          start_blockers=blockers, start_blocked_reason='；'.join(blockers),
                          localization_reason=str(self.map_status.get('reason', '尚无地图定位状态')),
                          gate_blocking=str(self.gate_status.get('blocking', '尚无门控状态')),
