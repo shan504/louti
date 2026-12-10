@@ -83,6 +83,7 @@ def main(args=None):
             self.cloud_error = '等待新鲜实时点云'
             self.last_submit, self.last_status = -math.inf, -math.inf
             self.last_trace = -math.inf
+            self.last_fault_report = None
             self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='louti-replay-cloud')
             self.command_pub = self.create_publisher(Twist, '/louti/patrol/scan_cmd', 10)
             self.status_pub = self.create_publisher(String, '/louti/replay/status', 10)
@@ -93,6 +94,8 @@ def main(args=None):
             self.create_subscription(PointCloud2, '/louti/lio/cloud_world', self.on_cloud,
                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
             self.create_timer(.05, self.tick)
+            self.get_logger().info('REPLAY_NOISE_V1: <=8 connected points at 6cm; '
+                'zero during confirmation, fresh clear scan releases, repeat obstacle stops')
 
         def ros_now(self):
             return self.get_clock().now().nanoseconds*1e-9
@@ -135,7 +138,7 @@ def main(args=None):
         def process_cloud(pending, pose):
             raw, stamp, received = pending
             message = deserialize_message(raw, PointCloud2)
-            return ObstacleCloud(cloud_xyz(message), pose), stamp, received
+            return ObstacleCloud(cloud_xyz(message), pose, snapshot_id=stamp), stamp, received
 
         def tick(self):
             now, ros_now = time.monotonic(), self.ros_now()
@@ -172,7 +175,8 @@ def main(args=None):
                 command = Twist()
                 command.linear.x, command.linear.y, command.angular.z = result.command
                 self.command_pub.publish(command)
-                if now-self.last_status >= .1:
+                new_fault = core.fault is not None and core.fault != self.last_fault_report
+                if now-self.last_status >= .1 or new_fault:
                     state = {'route_id': options.route_file.stem, 'session_id': route['session_id'],
                              'ready': result.ready, 'reason': result.reason, 'progress_m': result.progress_m,
                              'total_m': result.total_m, 'completed': result.completed,
@@ -183,9 +187,25 @@ def main(args=None):
                              'command': list(result.command), 'tracking': core.diagnostics}
                     self.status_pub.publish(String(data=json.dumps(state, ensure_ascii=False, allow_nan=False)))
                     self.last_status = now
-                    if core.started and now-self.last_trace >= 1.:
+                    if core.started and (now-self.last_trace >= 1. or new_fault):
                         self.get_logger().info('REPLAY_TRACE '+json.dumps(state, ensure_ascii=False, allow_nan=False))
                         self.last_trace = now
+                    if new_fault:
+                        self.last_fault_report = core.fault
+                        self.get_logger().warning('REPLAY_STOP '+json.dumps(state, ensure_ascii=False, allow_nan=False))
+                        if core.diagnostics.get('obstacle') and self.obstacles is not None:
+                            # Save the already-stopped decision's exact bounded
+                            # input. Never publish/replay motion from this file.
+                            try:
+                                folder = options.route_file.parent.parent/'obstacles'
+                                folder.mkdir(parents=True, exist_ok=True)
+                                path = folder/(options.route_file.stem+'.npz')
+                                np.savez_compressed(path, points_world=self.obstacles.points,
+                                    cloud_origin=self.obstacles.origin, route_points=core.points,
+                                    snapshot_json=json.dumps(state, ensure_ascii=False, allow_nan=False))
+                                self.get_logger().info('障碍证据已保存：'+str(path))
+                            except OSError as exc:
+                                self.get_logger().warning('障碍证据保存失败：'+str(exc))
             except Exception as exc:
                 core.fault = '回放处理异常，已停止：'+str(exc)
                 self.command_pub.publish(Twist())

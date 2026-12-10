@@ -60,9 +60,15 @@ class SurveyFollowerTests(unittest.TestCase):
         self.assertTrue(follower.tick(1., points[0], 0., clear_cloud(), enabled=False).ready)
         blocked = ObstacleCloud(np.array([[.28, 0., .4], [1., 1., 0.]]), points[0])
         result = follower.tick(1.05, points[0], 0., blocked, enabled=True)
+        self.assertTrue(result.ready)
+        self.assertEqual(result.command, (0., 0., 0.))
+        self.assertIn('孤立飘点', result.reason)
+        # The same thin obstacle in a distinct scan is NOT filtered away.
+        next_scan = ObstacleCloud(np.array([[.28, 0., .4], [1., 1., 0.]]), points[0])
+        result = follower.tick(1.25, points[0], 0., next_scan, enabled=True)
         self.assertFalse(result.ready)
         self.assertIn('障碍', result.reason)
-        result = follower.tick(1.10, points[0], 0., clear_cloud(), enabled=True)
+        result = follower.tick(1.30, points[0], 0., clear_cloud(), enabled=True)
         self.assertFalse(result.ready)
         self.assertEqual(result.command, (0., 0., 0.))
 
@@ -97,8 +103,110 @@ class SurveyFollowerTests(unittest.TestCase):
                 result = follower.tick(1., points[0], 0., cloud, enabled=False)
                 self.assertTrue(result.ready, result.reason)
                 wall = np.vstack((cloud_points, [.3, 0., .17+.30]))
-                blocked = follower.tick(1.05, points[0], 0., ObstacleCloud(wall, points[0]), enabled=True)
+                first = follower.tick(1.05, points[0], 0., ObstacleCloud(wall, points[0]), enabled=True)
+                self.assertEqual(first.command, (0., 0., 0.))
+                blocked = follower.tick(1.25, points[0], 0., ObstacleCloud(wall, points[0]), enabled=True)
                 self.assertFalse(blocked.ready)
+
+    def test_single_frame_speckle_holds_zero_then_fresh_clear_scan_releases(self):
+        points = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        follower = SurveyFollower(points)
+        follower.tick(1., points[0], 0., clear_cloud(), enabled=True)
+        speckle = ObstacleCloud(np.array([[.28, 0., .4]]), points[0], snapshot_id=10.)
+        for t in (1.05, 1.10, 1.15, 1.20):
+            result = follower.tick(t, points[0], 0., speckle, enabled=True)
+            self.assertTrue(result.ready)
+            self.assertEqual(result.command, (0., 0., 0.))
+            self.assertIsNone(follower.fault)
+        result = follower.tick(1.25, points[0], 0., clear_cloud(), enabled=True)
+        self.assertTrue(result.ready)
+        self.assertGreater(result.command[0], 0.)
+        self.assertEqual(follower.transient_clouds_filtered, 1)
+
+    def test_dense_obstacle_inside_thirty_cm_band_is_never_cleared(self):
+        points = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        cloud = ObstacleCloud(np.array([[.27+i*.002, 0., .4] for i in range(9)]), points[0])
+        follower = SurveyFollower(points)
+        result = follower.tick(1., points[0], 0., cloud, enabled=True)
+        self.assertFalse(result.ready)
+        self.assertEqual(result.command, (0., 0., 0.))
+        self.assertIn('前+0.27m', result.reason)
+        detail = follower.diagnostics['obstacle']
+        self.assertEqual(detail['hit_count'], 9)
+        self.assertFalse(detail['sparse_in_route_band'])
+        self.assertEqual(detail['cluster_sizes_capped_at_9'], [9]*9)
+
+    def test_eight_point_cluster_only_releases_after_a_new_clear_scan(self):
+        points = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        for repeated in (False, True):
+            with self.subTest(repeated=repeated):
+                follower = SurveyFollower(points)
+                cluster = np.array([[.27+i*.002, 0., .4] for i in range(8)])
+                first = follower.tick(1., points[0], 0.,
+                    ObstacleCloud(cluster, points[0], snapshot_id=10.), enabled=True)
+                self.assertTrue(first.ready)
+                self.assertEqual(first.command, (0., 0., 0.))
+                self.assertEqual(follower.diagnostics['obstacle']['cluster_sizes_capped_at_9'], [8]*8)
+                next_cloud = (ObstacleCloud(cluster, points[0], snapshot_id=10.1)
+                              if repeated else clear_cloud())
+                second = follower.tick(1.1, points[0], 0., next_cloud, enabled=True)
+                if repeated:
+                    self.assertFalse(second.ready)
+                    self.assertEqual(second.command, (0., 0., 0.))
+                else:
+                    self.assertTrue(second.ready)
+                    self.assertGreater(second.command[0], 0.)
+
+    def test_long_thin_connected_object_is_not_misclassified_as_eight_point_noise(self):
+        points = np.array([[.05*i, 0., .4] for i in range(15)])
+        cloud = ObstacleCloud(points, [0., 0., .4])
+        for i in (0, 14, 7):
+            self.assertEqual(cloud.cluster_size(i), 9)
+
+    def test_clear_recheck_of_same_stamp_cannot_release_pending_noise(self):
+        route = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        follower = SurveyFollower(route)
+        follower.tick(1., route[0], 0., ObstacleCloud([[.28, 0., .4]], route[0], 10.), enabled=True)
+        cloud = clear_cloud()
+        cloud.snapshot_id = 10.
+        result = follower.tick(1.1, route[0], 0., cloud, enabled=True)
+        self.assertEqual(result.command, (0., 0., 0.))
+        result = follower.tick(1.2, route[0], 0., cloud, enabled=True, healthy=False)
+        self.assertFalse(result.ready)
+        self.assertEqual(result.command, (0., 0., 0.))
+
+    def test_sparse_confirmation_is_bounded_and_stale_snapshot_cannot_release(self):
+        points = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        follower = SurveyFollower(points)
+        blocked = ObstacleCloud(np.array([[.28, 0., .4]]), points[0], snapshot_id=10.)
+        for i in range(14):
+            result = follower.tick(1.+i*.05, points[0], 0., blocked, enabled=True)
+            self.assertEqual(result.command, (0., 0., 0.))
+        self.assertFalse(result.ready)
+        self.assertIsNotNone(follower.fault)
+
+    def test_different_wrapper_with_same_source_stamp_is_not_a_second_scan(self):
+        points = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        follower = SurveyFollower(points)
+        for i in range(4):
+            cloud = ObstacleCloud(np.array([[.28, 0., .4]]), points[0], snapshot_id=10.)
+            result = follower.tick(1.+i*.05, points[0], 0., cloud, enabled=True)
+            self.assertTrue(result.ready)
+            self.assertEqual(result.command, (0., 0., 0.))
+        cloud = ObstacleCloud(np.array([[.28, 0., .4]]), points[0], snapshot_id=10.1)
+        self.assertFalse(follower.tick(1.2, points[0], 0., cloud, enabled=True).ready)
+
+    def test_clear_scan_after_confirmation_deadline_does_not_release(self):
+        route = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        follower = SurveyFollower(route)
+        cloud = ObstacleCloud([[.28, 0., .4]], route[0], 10.)
+        for t in (1., 1.2, 1.4, 1.5):
+            result = follower.tick(t, route[0], 0., cloud, enabled=True)
+            self.assertTrue(result.ready)
+        result = follower.tick(1.65, route[0], 0., clear_cloud(), enabled=True)
+        self.assertFalse(result.ready)
+        self.assertEqual(result.command, (0., 0., 0.))
+        self.assertIn('确认超时', result.reason)
 
     def test_equal_xy_higher_stair_branch_cannot_erase_lower_obstacle(self):
         cloud = ObstacleCloud(np.array([[.1, 0., .3]]), [0., 0., .4])

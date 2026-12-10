@@ -79,6 +79,7 @@ def main():
                 super().__init__('louti_replay_isolated_probe')
                 self.session, self.route_id = str(uuid.uuid4()), None
                 self.enabled, self.inputs, self.advance, self.obstacle = False, True, False, False
+                self.cloud_mode = 'continuous'
                 self.x, self.last_publish = 0., time.monotonic()
                 self.source_delay = 0.
                 self.status, self.commands, self.final_commands = {}, [], []
@@ -119,7 +120,9 @@ def main():
                 body.pose.pose.position.x, body.pose.pose.position.z = self.x, .4
                 body.pose.pose.orientation.w = 1.
                 self.body_pub.publish(body)
-                points = (np.vstack((self.floor, [[self.x+.25, 0., .4]])).astype('<f4')
+                if self.cloud_mode == 'hold':
+                    return
+                points = (np.vstack((self.floor, [[self.x+.25+i*.002, 0., .4] for i in range(8)])).astype('<f4')
                           if self.obstacle else self.floor)
                 cloud = PointCloud2()
                 cloud.header.stamp, cloud.header.frame_id = stamp, 'louti_world'
@@ -129,6 +132,8 @@ def main():
                 cloud.point_step, cloud.row_step, cloud.is_dense = 12, 12*len(points), True
                 cloud.data = array('B', points.tobytes())
                 self.cloud_pub.publish(cloud)
+                if self.cloud_mode == 'once':
+                    self.cloud_mode = 'hold'
 
         probe = Probe()
         child = None
@@ -174,11 +179,13 @@ def main():
             nonlocal child, stream
             stop_child()
             probe.enabled, probe.inputs, probe.advance, probe.obstacle = False, True, False, False
+            probe.cloud_mode = 'continuous'
             probe.session, probe.route_id = str(uuid.uuid4()), name
             probe.x, probe.last_publish = 0., time.monotonic()
             probe.source_delay = source_delay
             probe.status, probe.commands = {}, []
-            route = directory / (name+'.yaml')
+            (directory/'sessions').mkdir(exist_ok=True)
+            route = directory / 'sessions' / (name+'.yaml')
             route.write_text(yaml.safe_dump({'schema': 1, 'frame': 'louti_world',
                 'session_id': probe.session, 'map_id': 'synthetic-replay-map',
                 'footprint_radius_m': .22, 'obstacle_inflation_m': .02,
@@ -241,16 +248,35 @@ def main():
             require_zero_hold(.6)
             assert probe.status.get('ready') is False, 'Input recovery automatically resumed a failed replay'
 
+            start_case('single_frame_eight_points')
+            begin_private_execution()
+            probe.obstacle, probe.cloud_mode = True, 'once'
+            spin_until(lambda: '孤立飘点' in probe.status.get('reason', ''), 2.,
+                       'Eight-point transient was not held for confirmation')
+            assert probe.status.get('ready') is True, probe.status
+            assert probe.status['command'] == [0., 0., 0.], probe.status
+            probe.obstacle, probe.cloud_mode = False, 'continuous'
+            spin_until(lambda: probe.status.get('tracking', {}).get('transient_clouds_filtered') == 1
+                       and probe.status.get('command', [0.])[0] > .001,
+                       2., 'A fresh clear scan did not release the transient hold')
+            assert probe.status.get('ready') is True, probe.status
+
             start_case('new_obstacle')
             begin_private_execution()
             probe.obstacle = True
             spin_until(lambda: probe.status.get('ready') is False, 2., 'New body-height obstacle did not stop replay')
             assert '障碍' in probe.status.get('reason', ''), probe.status
             require_zero_hold()
+            evidence = directory/'obstacles/new_obstacle.npz'
+            assert evidence.is_file(), 'Obstacle stop did not save its evidence'
+            with np.load(evidence, allow_pickle=False) as saved:
+                snapshot = json.loads(str(saved['snapshot_json']))
+                assert snapshot['command'] == [0., 0., 0.]
+                assert snapshot['tracking']['obstacle']['hit_count'] == 8
             probe.obstacle = False
             require_zero_hold(.6)
             assert probe.status.get('ready') is False, 'Removing an obstacle automatically resumed replay'
-            print('PASS: 350 ms source delay, disabled preparation, continuous private commands, endpoint zero, stale/obstacle latching; no actuator publishers')
+            print('PASS: 535 ms source delay, disabled preparation, continuous private commands, endpoint zero, transient eight-point hold/release, persistent obstacle evidence and stale latching; no actuator publishers')
         except BaseException:
             for path in paths:
                 print('\n--- '+path.name+' ---\n'+path.read_text(errors='replace')[-18000:], file=sys.stderr)

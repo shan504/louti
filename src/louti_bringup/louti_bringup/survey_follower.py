@@ -26,7 +26,7 @@ class ObstacleCloud:
     The generous crop contains every possible probe used before this snapshot
     expires. A point-count limit rejects work instead of dropping obstacles.
     """
-    def __init__(self, points, body_position):
+    def __init__(self, points, body_position, snapshot_id=None):
         points = np.asarray(points, dtype=float)
         body = np.asarray(body_position, dtype=float)
         if (points.ndim != 2 or points.shape[1] != 3 or not 0 < len(points) <= 500000
@@ -40,19 +40,58 @@ class ObstacleCloud:
         self.origin = body.copy()
         self.points = np.ascontiguousarray(points)
         self.tree = cKDTree(points[:, :2]) if len(points) else None
+        self.spatial_tree = None
+        self.cluster_sizes = {}
+        self.snapshot_id = snapshot_id
+        self.last_check = {}
+
+    def cluster_size(self, index):
+        """6 cm connected component size, capped at nine (not a radius count).
+
+        Searching at most nine neighbors per vertex bounds the work. A long
+        thin object remains a large component even if each point has few
+        immediate neighbors. Cached sizes belong only to this immutable scan.
+        """
+        index = int(index)
+        if index in self.cluster_sizes:
+            return self.cluster_sizes[index]
+        if self.spatial_tree is None:
+            self.spatial_tree = cKDTree(self.points)
+        seen, pending = {index}, [index]
+        while pending and len(seen) <= 8:
+            current = pending.pop()
+            if self.cluster_sizes.get(current, 0) >= 9:
+                for item in seen:
+                    self.cluster_sizes[item] = 9
+                return 9
+            distance, neighbors = self.spatial_tree.query(self.points[current], k=9,
+                distance_upper_bound=.060000001, workers=1)
+            for neighbor in neighbors[np.isfinite(distance)]:
+                neighbor = int(neighbor)
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    pending.append(neighbor)
+        size = min(9, len(seen))
+        for item in seen:
+            self.cluster_sizes[item] = size
+        return size
 
     def clear(self, probes, radius, body_height, ground_path=None):
+        self.last_check = {'kind': 'clear'}
         probes = np.asarray(probes, dtype=float)
         if (probes.ndim != 2 or probes.shape[1] != 3 or not np.isfinite(probes).all()
                 or np.any(np.abs(probes-self.origin) > [2., 2., 2.])):
+            self.last_check = {'kind': 'invalid_probe'}
             return False
         if self.tree is None:
             return True
         neighborhoods = self.tree.query_ball_point(probes[:, :2], radius, workers=1)
         terrain = set()
+        route_distance = {}
         if ground_path is not None:
             ground_path = np.asarray(ground_path, dtype=float)
             if ground_path.ndim != 2 or ground_path.shape[1] != 3 or len(ground_path) < 2 or not np.isfinite(ground_path).all():
+                self.last_check = {'kind': 'invalid_ground_path'}
                 return False
             ids = np.unique(np.concatenate([np.asarray(group, dtype=int) for group in neighborhoods]))
             points = self.points[ids]
@@ -73,13 +112,27 @@ class ObstacleCloud:
             # Equal-XY branches use the lower height, never a higher floor that
             # could erase an obstacle. This is exclusion, not support evidence.
             terrain = set(ids[points[:, 2] <= body_z-body_height+.14+1e-6].tolist())
+            route_distance = dict(zip(ids.tolist(), np.sqrt(nearest).tolist()))
         for point, ids in zip(probes, neighborhoods):
             if terrain:
                 ids = [index for index in ids if index not in terrain]
             heights = self.points[ids, 2]
             # Only the body envelope is checked. Ground exclusion uses the
             # actual configured standing clearance, not a flat floor or Z=0.
-            if np.any((heights > point[2]-body_height+.14) & (heights < point[2]+.27)):
+            hit = np.asarray(ids, dtype=int)[(heights > point[2]-body_height+.14) & (heights < point[2]+.27)]
+            if len(hit):
+                # Up to eight connected points label a possible speckle. Even
+                # one hit stops forward output until another clear scan.
+                sizes = np.array([self.cluster_size(i) for i in hit])
+                distances = np.array([route_distance.get(int(i), math.inf) for i in hit])
+                order = np.argsort(np.linalg.norm(self.points[hit]-self.origin, axis=1))[:16]
+                self.last_check = dict(kind='collision', hit_count=int(len(hit)),
+                    points_world=self.points[hit[order]].tolist(), probe_world=point.tolist(),
+                    envelope_z=[float(point[2]-body_height+.14), float(point[2]+.27)],
+                    cluster_sizes_capped_at_9=sizes[order].tolist(),
+                    noise_cluster_max_points=8, cluster_link_m=.06,
+                    sparse_in_route_band=bool(np.all(sizes <= 8) and np.all(distances <= .30)),
+                    radius_m=float(radius), terrain_points_excluded=int(len(terrain)))
                 return False
         return True
 
@@ -109,6 +162,53 @@ class SurveyFollower:
         self.progress, self.speed, self.last_time = 0., 0., None
         self.started, self.fault = False, None
         self.diagnostics = {}
+        self.pending_obstacle = None
+        self.transient_clouds_filtered = 0
+
+    def obstacle_result(self, now, position, yaw, obstacles, clear, enabled):
+        """Hold zero for a sparse first hit; only a fresh clear scan releases it.
+
+        Dense hits or a repeat in another scan latch a stop immediately. No
+        points are cleared merely because they fall near the recorded route.
+        """
+        token = obstacles.snapshot_id if obstacles.snapshot_id is not None else obstacles
+        pending = self.pending_obstacle
+        if clear:
+            if pending is None:
+                return None
+            if now-pending['since'] >= .60:
+                return self.fail('孤立点确认超时，没有及时完成更新点云检查', enabled)
+            if token != pending['token']:
+                self.transient_clouds_filtered += 1
+                self.diagnostics['transient_clouds_filtered'] = self.transient_clouds_filtered
+                self.pending_obstacle = None
+                return None
+            self.speed = 0.
+            return self.result(True, '疑似孤立飘点：暂缓前进，等待下一帧确认')
+        detail = dict(obstacles.last_check)
+        if detail.get('kind') != 'collision':
+            return self.fail('实时点云碰撞检查范围无效', enabled)
+        samples = np.asarray(detail['points_world'])-position
+        c, s = math.cos(yaw), math.sin(yaw)
+        local = np.column_stack((c*samples[:, 0]+s*samples[:, 1],
+                                  -s*samples[:, 0]+c*samples[:, 1], samples[:, 2]))
+        detail['points_relative_forward_left_up'] = local.tolist()
+        self.diagnostics['obstacle'] = detail
+        self.diagnostics['transient_clouds_filtered'] = self.transient_clouds_filtered
+        first = local[0]
+        location = (f"命中{detail['hit_count']}点；最近点 前{first[0]:+.2f}m/"
+                    f"左{first[1]:+.2f}m/相对机身高{first[2]:+.2f}m")
+        self.speed = 0.
+        # The 0.30 m band only permits temporal denoising of isolated points.
+        # A fresh scan with ANY remaining collision confirms the stop; no
+        # spatial matching tolerance can erase a thin or moving obstacle.
+        if (not detail['sparse_in_route_band'] or
+                (pending is not None and token != pending['token']) or
+                (pending is not None and now-pending['since'] >= .60)):
+            return self.fail('点云障碍确认；'+location+'；已停止', enabled)
+        if pending is None:
+            self.pending_obstacle = {'token': token, 'since': now}
+        return self.result(True, '疑似孤立飘点：暂缓前进，等待下一帧确认；'+location)
 
     def point(self, arc):
         arc = float(np.clip(arc, 0., self.total))
@@ -165,7 +265,8 @@ class SurveyFollower:
         error = angle(math.atan2(direction[1], direction[0])-yaw) if np.linalg.norm(direction) > .005 else 0.
         self.diagnostics = dict(position=position.tolist(), yaw_rad=float(yaw),
                                 target=target.tolist(), heading_error_rad=float(error),
-                                route_distance_m=float(distance), max_speed_mps=self.max_speed)
+                                route_distance_m=float(distance), max_speed_mps=self.max_speed,
+                                transient_clouds_filtered=self.transient_clouds_filtered)
         if not completed and abs(error) > 2.8:
             return self.fail('实测路线需要接近 180 度原地掉头，请先调整起始朝向或路线', enabled)
         wanted_speed = min(self.max_speed, math.sqrt(max(0., 2*.3*remaining)))
@@ -201,8 +302,10 @@ class SurveyFollower:
             max(2, int(math.ceil((ground_end-ground_start)/.04))+1)),
             self.arc[(self.arc >= ground_start) & (self.arc <= ground_end)]])
         ground_path = np.asarray([self.point(arc) for arc in ground_arcs])
-        if not obstacles.clear(probes, self.radius, self.body_height, ground_path):
-            return self.fail('前方实测路线或机身扫掠范围出现障碍；已停止，请检查后重新开始', enabled)
+        clear = obstacles.clear(probes, self.radius, self.body_height, ground_path)
+        obstacle_result = self.obstacle_result(now, position, yaw, obstacles, clear, enabled)
+        if obstacle_result is not None:
+            return obstacle_result
         if not enabled:
             self.speed = 0.
             return self.result(True, '实测轨迹回放已就绪，等待明确启用运动')
