@@ -42,6 +42,10 @@ case "$1" in
     [[ -z "$sockets" ]] || die 'MID360S receive ports are occupied. No existing driver was stopped.'
     /usr/bin/python3 "$root/scripts/prepare_elevator.py"
     bash "$root/scripts/setup.sh" --no-build
+    # This Go2's proven wired MID360S path needs a secondary host address and
+    # a sensor-only route. Never replace eth0's Go2 address or the Wi-Fi route.
+    /usr/bin/python3 "$root/scripts/lidar_network.py" \
+      "$root/config/local/elevator/livox.json" --interface eth0 --configure
     run="$(mktemp -d "$root/runtime/elevator/run_$(date +%Y%m%d_%H%M%S)_XXXX")"
     mkdir -p "$run/pcd" "$run/logs" "$root/runtime/elevator_sdk"
     cp -a "$root/config/local/elevator" "$run/config"

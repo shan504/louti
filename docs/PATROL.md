@@ -36,6 +36,8 @@ bash scripts/patrol.sh start indoor_stairs
 
 启动后终端会持续显示中文操作回执、当前目标进度、地图定位、实时里程计和运动门控状态，每 5 秒输出心跳。再次执行同一地图的 `start` 会接回日志，保留当前会话及全部目标。`Ctrl+C` 只退出日志查看；停止运动使用面板暂停或下面的 `disarm`。需要继续执行后续命令时，使用 `start MAP_NAME --detach`。
 
+Elevator 启动会根据室内 Livox 配置，为已验证的雷达网口 `eth0` 补齐接收地址和单雷达 `/32` 路由。当前设备需要 `192.168.1.5/32` 与到 `192.168.1.156/32` 的路由；保留 `eth0` 的 `192.168.123.18`、无线地址和默认路由。地址配置为临时运行设置，下次启动会幂等检查和恢复。命令前的 `sudo -v` 用于该网络设置和 Docker 权限，不修改农场代码或网络配置文件。
+
 ## 原 Go2 面板操作
 
 1. Foxglove 连接 `ws://192.168.1.230:8766`，导入 `visualization/foxglove_patrol.json`。这是原 Go2 布局的室内副本；旧农场面板文件不修改。
@@ -109,6 +111,8 @@ docker logs --follow --tail 100 louti-indoor  # 上游雷达及 Elevator-LIO 原
 ```
 
 日志入口只读，不重启容器或发送运动指令。若里程计一直显示 `waiting for first LIO odometry`，表示本次上游建图会话尚未向机身适配器提供第一帧里程计；手动设置初始点或重复点击开始不能补足实时位置，应从 `louti-indoor` 日志查雷达、时钟接入和 LIO 初始化。
+
+已确认的一次故障是接收地址 `192.168.1.5` 缺失，导致 Livox `bind failed`，继而两路传感器收到零包、时钟启动超时。更新后执行 `shutdown` 再 `start indoor_stairs_fixed`：启动入口恢复雷达网络，并启动新的传感器会话清除旧超时状态。仅重启巡检界面无法恢复已锁定的上游会话；无需编译或重新建图。
 
 继续使用遥控建图时，停止 patrol 后可用 `bash scripts/elevator.sh view` 恢复建图显示。农场的导航按钮、路线与运动输出不能与此入口同时运行。
 
