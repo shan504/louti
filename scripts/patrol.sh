@@ -11,10 +11,19 @@ owned() {
     || die "$1 is not owned by the indoor project."
 }
 usage() {
-  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | repair SOURCE_MAP NEW_MAP | start MAP_NAME | restart MAP_NAME | status | logs | stop | shutdown'
+  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | repair SOURCE_MAP NEW_MAP | start MAP_NAME [--detach] | restart MAP_NAME [--detach] | status | logs | raw-logs | stop | shutdown'
 }
 [[ $# -ge 1 ]] || { usage; exit 1; }
 action="$1"; shift
+follow_logs=true
+if [[ "$action" == start || "$action" == restart ]]; then
+  if [[ $# -eq 2 && "$2" == --detach ]]; then
+    follow_logs=false
+    set -- "$1"
+  elif [[ $# -ne 1 ]]; then
+    die "$action requires MAP_NAME and optional --detach."
+  fi
+fi
 docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the project runtime/bin on PATH.'
 [[ ! -L "$root/runtime" ]] || die 'The indoor runtime directory must not be a symlink.'
 case "$action" in
@@ -47,7 +56,10 @@ case "$action" in
     # Restart only the indoor operator/localization container. Keep the live
     # Elevator session and its coordinate epoch; start remains DISARMED.
     bash "$root/scripts/patrol.sh" stop
-    exec bash "$root/scripts/patrol.sh" start "$1"
+    if [[ "$follow_logs" == true ]]; then
+      exec bash "$root/scripts/patrol.sh" start "$1"
+    fi
+    exec bash "$root/scripts/patrol.sh" start "$1" --detach
     ;;
   deps)
     [[ $# -eq 0 ]] || die 'deps takes no arguments.'
@@ -99,8 +111,17 @@ case "$action" in
     flock -n 8 || die 'Another patrol start is in progress.'
     if docker inspect "$container" >/dev/null 2>&1; then
       owned "$container"
-      [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]] \
-        || die 'Patrol is already running; stop it before choosing another map.'
+      if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
+        [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.map"}}' "$container")" == "$1" ]] \
+          || die 'Another patrol map is running; stop it before choosing a different map.'
+        printf '%s\n' '巡检已在运行，保留当前定位和全部点位。'
+        flock -u 8
+        exec 8>&-
+        if [[ "$follow_logs" == true ]]; then
+          exec bash "$root/scripts/patrol.sh" logs
+        fi
+        exit 0
+      fi
       docker rm "$container" >/dev/null
     fi
     if docker inspect louti-indoor >/dev/null 2>&1; then
@@ -151,16 +172,33 @@ PY
     printf '%s\n' '巡检界面已启动，运动保持禁用。连接 ws://192.168.1.230:8766；使用 visualization/foxglove_patrol.json。' \
       '先在运行 Foxglove 的同一台电脑打开 http://192.168.1.230:8767，完成点击时钟校准。' \
       '机器狗放回建图起点并保持原朝向；正在自动匹配保存的起点，定位就绪后添加目标并点击开始巡检。' \
-      '查看运行结果：bash scripts/patrol.sh logs'
+      '实时日志：bash scripts/patrol.sh logs；原始日志：bash scripts/patrol.sh raw-logs'
+    flock -u 8
+    exec 8>&-
+    if [[ "$follow_logs" == true ]]; then
+      exec bash "$root/scripts/patrol.sh" logs
+    fi
     ;;
-  logs|status)
+  logs|status|raw-logs)
     [[ $# -eq 0 ]] || die "$action takes no arguments."
     owned "$container"
-    if [[ "$action" == logs ]]; then
+    if [[ "$action" == raw-logs ]]; then
       exec docker logs --follow --tail 100 "$container"
     fi
     docker inspect -f 'State={{.State.Status}} Map={{index .Config.Labels "io.louti.map"}}' "$container"
-    docker logs --tail 30 "$container"
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]]; then
+      docker logs --tail 60 "$container"
+      exit 0
+    fi
+    args=()
+    terminal=()
+    [[ "$action" != status ]] || args=(--once)
+    if [[ "$action" == logs && -t 0 && -t 1 ]]; then
+      terminal=(-it)
+    fi
+    exec docker exec "${terminal[@]}" -e TZ=Asia/Shanghai "$container" \
+      bash /project-code/docker/elevator-entrypoint.sh \
+      python3 -u /project-code/scripts/patrol_watch.py "${args[@]}"
     ;;
   stop|shutdown)
     [[ $# -eq 0 ]] || die "$action takes no arguments."

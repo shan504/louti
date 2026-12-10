@@ -22,19 +22,125 @@ class PatrolRuntimeTests(unittest.TestCase):
         shutil.copy2(ROOT/'scripts/patrol.sh', self.root/'scripts/patrol.sh')
         self.log = self.root/'calls.jsonl'
         (self.root/'bin/docker').write_text('''#!/usr/bin/env python3
-import json,os,sys
-with open(os.environ['CALL_LOG'],'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
-if sys.argv[1]=='inspect' and 'Labels' in ' '.join(sys.argv):
- print(os.environ.get('OWNER','shan504/louti'))
+import fcntl,json,os,sys
+args=sys.argv[1:]
+with open(os.environ['CALL_LOG'],'a') as f: f.write(json.dumps(args)+'\\n')
+if args[0]=='inspect' and '-f' in args:
+ template=args[args.index('-f')+1]
+ if 'io.louti.project' in template: print(os.environ.get('OWNER','shan504/louti'))
+ elif template=='{{.State.Running}}': print(os.environ.get('RUNNING','true'))
+ elif 'io.louti.map' in template: print(os.environ.get('MAP_NAME','saved_map'))
+elif args[0]=='exec' and '/project-code/scripts/patrol_watch.py' in args:
+ lock_path=os.environ['WATCH_START_LOCK']
+ if os.path.exists(lock_path):
+  with open(lock_path,'a') as lock:
+   try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   except BlockingIOError:
+    print('patrol start lock remained held while following logs',file=sys.stderr)
+    sys.exit(73)
+ with open(os.environ['WATCH_OBSERVED'],'w') as f: f.write('watcher attached; start lock free')
 ''')
         (self.root/'bin/docker').chmod(0o755)
-        self.env = dict(os.environ, PATH=str(self.root/'bin')+':'+os.environ['PATH'], CALL_LOG=str(self.log))
+        self.env = dict(os.environ, PATH=str(self.root/'bin')+':'+os.environ['PATH'], CALL_LOG=str(self.log),
+                        WATCH_START_LOCK=str(self.root/'runtime/patrol/start.lock'),
+                        WATCH_OBSERVED=str(self.root/'watch-observed'))
 
     def run_command(self, *args, **env):
         result = subprocess.run(['bash', str(self.root/'scripts/patrol.sh'), *args],
                                 env=dict(self.env, **env), text=True, capture_output=True, timeout=5)
-        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
         return result, calls
+
+    def existing_map(self, name='saved_map'):
+        directory = self.root/'runtime/patrol/maps'/name
+        directory.mkdir(parents=True)
+        (directory/'metadata.json').write_text('{"map_id":"existing-map"}\n')
+        (directory/'map.npz').write_bytes(b'existing map; never replace during attach')
+        queue = self.root/'runtime/patrol/queues/existing-map_last_session.json'
+        queue.parent.mkdir()
+        queue.write_text('{"goals":[{"floor_id":"floor_2","position":[1,2,3.4]}]}\n')
+        localization = self.root/'runtime/patrol/localization-session.json'
+        localization.write_text('{"session":"existing-live-session","valid":true}\n')
+        return {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in (directory/'metadata.json', directory/'map.npz', queue, localization)}
+
+    def assert_preserved(self, files):
+        for path, original in files.items():
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original, str(path))
+
+    def assert_readonly_calls(self, calls):
+        for call in calls:
+            self.assertIn(call[0], ('info', 'image', 'inspect', 'exec', 'logs'), call)
+            if call[0] == 'image':
+                self.assertEqual(call[1], 'inspect', call)
+            if call[0] == 'exec':
+                self.assertIn('/project-code/scripts/patrol_watch.py', call)
+            self.assertNotIn('disarm', call)
+
+    def test_running_same_map_start_attaches_without_resetting_session_or_queue(self):
+        files = self.existing_map()
+        result, calls = self.run_command('start', 'saved_map')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('保留当前定位和全部点位', result.stdout)
+        self.assert_preserved(files)
+        self.assert_readonly_calls(calls)
+        watchers = [call for call in calls if call[0] == 'exec']
+        self.assertEqual(len(watchers), 1)
+        self.assertNotIn('--once', watchers[0])
+        # The mock checks the actual advisory lock from a distinct process;
+        # following output must not keep future starts permanently blocked.
+        self.assertTrue((self.root/'runtime/patrol/start.lock').exists())
+        self.assertEqual((self.root/'watch-observed').read_text(), 'watcher attached; start lock free')
+
+    def test_running_same_map_detach_returns_without_attaching_or_resetting(self):
+        files = self.existing_map()
+        result, calls = self.run_command('start', 'saved_map', '--detach')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_preserved(files)
+        self.assert_readonly_calls(calls)
+        self.assertFalse(any(call[0] in ('exec', 'logs') for call in calls))
+        self.assertFalse((self.root/'watch-observed').exists())
+
+    def test_running_other_map_is_preserved_and_never_attached_or_replaced(self):
+        files = self.existing_map()
+        result, calls = self.run_command('start', 'saved_map', MAP_NAME='different_map')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Another patrol map is running', result.stderr)
+        self.assert_preserved(files)
+        self.assert_readonly_calls(calls)
+        self.assertFalse(any(call[0] in ('exec', 'logs') for call in calls))
+
+    def test_logs_and_status_only_attach_readonly_watcher_with_expected_lifetime(self):
+        files = self.existing_map()
+        for action in ('logs', 'status'):
+            with self.subTest(action=action):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.run_command(action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_preserved(files)
+                self.assert_readonly_calls(calls)
+                watchers = [call for call in calls if call[0] == 'exec']
+                self.assertEqual(len(watchers), 1)
+                self.assertEqual('--once' in watchers[0], action == 'status')
+                self.assertIn('TZ=Asia/Shanghai', watchers[0])
+                self.assertFalse((self.root/'runtime/patrol/start.lock').exists())
+
+    def test_stopped_container_status_reads_logs_without_starting_anything(self):
+        files = self.existing_map()
+        result, calls = self.run_command('status', RUNNING='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_preserved(files)
+        self.assert_readonly_calls(calls)
+        self.assertFalse(any(call[0] == 'exec' for call in calls))
+        self.assertIn(['logs', '--tail', '60', 'louti-patrol'], calls)
+
+    def test_console_has_no_ros_publishers_clients_or_mutating_subprocess(self):
+        tree = ast.parse((ROOT/'scripts/patrol_watch.py').read_text())
+        calls = [item.func for item in ast.walk(tree) if isinstance(item, ast.Call)]
+        method_names = {call.attr for call in calls if isinstance(call, ast.Attribute)}
+        self.assertIn('create_subscription', method_names)
+        self.assertTrue({'create_publisher', 'create_client', 'create_service', 'call_async',
+                         'Popen', 'run', 'system'}.isdisjoint(method_names))
 
     def test_foreign_patrol_container_not_stopped_or_disarmed(self):
         result, calls = self.run_command('stop', OWNER='farm')

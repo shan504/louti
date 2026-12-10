@@ -228,7 +228,8 @@ class MissionTests(unittest.TestCase):
         node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
             pose=np.eye(4), session='s', body_valid=True, body_valid_rx=10., pose_rx=10.,
             pose_stamp=100., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
-            map_status={'map_id': 'map-A', 'session_id': 's', 'seed_floor': None},
+            map_status={'map_id': 'map-A', 'session_id': 's', 'seed_floor': None,
+                        'initial_pose_mode': 'manual'},
             map_valid=False, map_valid_rx=10., alignment=None, alignment_rx=0.,
             ownership_valid=lambda: True,
             get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100e9))))
@@ -236,6 +237,46 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(len(blockers), 1)
         self.assertIn('尚未设置地图初始位姿', blockers[0])
         self.assertIn('拖出朝向', blockers[0])
+
+    def test_saved_start_waits_for_body_pose_without_requesting_manual_seed(self):
+        mission = Mission('map-A')
+        mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
+        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+            pose=None, session='s', body_valid=False, body_valid_rx=0., pose_rx=0.,
+            pose_stamp=0., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
+            map_status={'map_id': 'map-A', 'session_id': 's', 'seed_floor': None,
+                        'initial_pose_mode': 'saved-start', 'seed_status': 'absent'},
+            map_valid=False, map_valid_rx=10., alignment=None, alignment_rx=0.,
+            ownership_valid=lambda: True,
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100e9))))
+        blockers = node_method('start_blockers', {})(node, 10.)
+        self.assertEqual(len(blockers), 2)
+        self.assertIn('等待实时机身位姿，随后自动采用保存起点定位', blockers)
+        self.assertNotIn('拖出朝向', '；'.join(blockers))
+        self.assertIsNone(node.pose)
+        self.assertFalse(node.map_valid)
+
+    def test_seed_rejection_reports_latest_error_in_manual_and_saved_start_modes(self):
+        mission = Mission('map-A')
+        mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
+        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+            pose=np.eye(4), session='s', body_valid=True, body_valid_rx=10., pose_rx=10.,
+            pose_stamp=100., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
+            map_status={}, map_valid=False, map_valid_rx=10., alignment=None, alignment_rx=0.,
+            ownership_valid=lambda: True,
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100e9))))
+        blockers_method = node_method('start_blockers', {})
+        for mode in ('manual', 'saved-start'):
+            for error in ('保存起点与当前机身高度不符', None):
+                with self.subTest(mode=mode, seed_error=error):
+                    node.map_status = {'map_id': 'map-A', 'session_id': 's', 'seed_floor': None,
+                        'initial_pose_mode': mode, 'seed_status': 'rejected', 'seed_error': error,
+                        'reason': '实时机身位姿已过期'}
+                    blockers = blockers_method(node, 10.)
+                    self.assertEqual(len(blockers), 1)
+                    self.assertIn(error or '实时机身位姿已过期', blockers[0])
+                    self.assertNotIn('拖出朝向', blockers[0])
+                    self.assertNotIn('随后自动', blockers[0])
 
     def test_accepted_goal_immediately_acknowledges_number_and_does_not_arm(self):
         mission, acknowledgements = Mission('map-A'), []

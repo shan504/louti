@@ -34,6 +34,8 @@ bash scripts/patrol.sh start indoor_stairs
 
 `start` 复用或启动独立 Elevator-LIO，并启动 `louti-patrol`；已有室内可视化会被停止以释放 8766。加载与添加目标不会使能运动。仅在明确点击开始/继续、地图匹配和路线检查通过后，任务管理器才向原有门控申请使能。
 
+启动后终端会持续显示中文操作回执、当前目标进度、地图定位、实时里程计和运动门控状态，每 5 秒输出心跳。再次执行同一地图的 `start` 会接回日志，保留当前会话及全部目标。`Ctrl+C` 只退出日志查看；停止运动使用面板暂停或下面的 `disarm`。需要继续执行后续命令时，使用 `start MAP_NAME --detach`。
+
 ## 原 Go2 面板操作
 
 1. Foxglove 连接 `ws://192.168.1.230:8766`，导入 `visualization/foxglove_patrol.json`。这是原 Go2 布局的室内副本；旧农场面板文件不修改。
@@ -43,6 +45,8 @@ bash scripts/patrol.sh start indoor_stairs
 5. 按顺序添加多点，然后明确点击“开始巡检”。暂停后需明确点击继续；定位恢复、重启、加载队列都不会自动恢复运动。
 
 可用“保存队列/加载队列”复用默认 `patrol` 队列；队列按地图 ID 分目录保存在 `runtime/patrol/queues/`。不同地图之间不复用坐标；已完成索引也被保存，加载后仍需确认定位并明确继续。点位目标受实测支持、净空和连通性限制，不能点击未知区域或把墙后目标吸附成跨墙路线。
+
+绿色格子是叠加在点云上的可选落点提示，没有改变保存地图。它只显示当前所选楼层的平面区域，楼梯中段不按一楼或二楼平面铺格。跨层规划使用保存轨迹和点云支持的三维楼梯连接；只有实际连接检查通过才能执行，不能以楼上和楼下的两个绿色点推断楼梯已经连通。
 
 ## 以后使用同一张地图
 
@@ -68,9 +72,10 @@ export PATH="$HOME/go2_indoor_louti/runtime/bin:$PATH"
 git -c http.proxy=http://127.0.0.1:17890 pull --ff-only
 bash scripts/patrol.sh shutdown
 bash scripts/patrol.sh repair indoor_stairs indoor_stairs_fixed
-bash scripts/patrol.sh start indoor_stairs_fixed
+bash scripts/patrol.sh start indoor_stairs_fixed --detach
 docker exec louti-patrol bash /project-code/docker/elevator-entrypoint.sh \
   ros2 topic pub --once /louti/patrol/action std_msgs/msg/String "{data: 'load:recovered'}"
+bash scripts/patrol.sh logs
 )
 ```
 
@@ -97,8 +102,13 @@ bash scripts/patrol.sh restart indoor_stairs
 bash scripts/louti disarm          # 立即请求软件停止运动
 bash scripts/patrol.sh stop        # 停止巡检和界面；保留实时 LIO 运行
 bash scripts/patrol.sh shutdown    # 停止巡检，并正常结束/保存本次实时 LIO
-bash scripts/patrol.sh logs        # 巡检、地图定位及界面日志
+bash scripts/patrol.sh logs        # 持续显示中文状态、操作回执和阻塞原因
+bash scripts/patrol.sh status      # 采样 2 秒后输出状态并返回
+bash scripts/patrol.sh raw-logs    # 原始巡检容器日志（含 Python 异常）
+docker logs --follow --tail 100 louti-indoor  # 上游雷达及 Elevator-LIO 原始日志
 ```
+
+日志入口只读，不重启容器或发送运动指令。若里程计一直显示 `waiting for first LIO odometry`，表示本次上游建图会话尚未向机身适配器提供第一帧里程计；手动设置初始点或重复点击开始不能补足实时位置，应从 `louti-indoor` 日志查雷达、时钟接入和 LIO 初始化。
 
 继续使用遥控建图时，停止 patrol 后可用 `bash scripts/elevator.sh view` 恢复建图显示。农场的导航按钮、路线与运动输出不能与此入口同时运行。
 

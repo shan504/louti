@@ -1,0 +1,70 @@
+"""Read-only watcher feedback and expiration without a ROS runtime."""
+import ast
+import importlib.util
+from pathlib import Path
+import unittest
+
+PATH = Path(__file__).resolve().parents[1]/'scripts/patrol_watch.py'
+spec = importlib.util.spec_from_file_location('patrol_watch', PATH)
+watch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(watch)
+
+
+class PatrolWatchTests(unittest.TestCase):
+    def test_missing_and_expired_true_are_unknown_and_never_report_valid(self):
+        state = watch.PatrolConsole()
+        self.assertIn('未收到数据', state.rows(0.)['map'])
+        state.update('map_valid', True, 1.)
+        state.update('armed', True, 1.)
+        self.assertIn('地图定位：有效', state.rows(1.)['map'])
+        self.assertIn('运动门控：已启用', state.rows(1.)['gate'])
+        self.assertIn('未知（状态已过期）', state.rows(3.1)['map'])
+        self.assertIn('未知（状态已过期）', state.rows(3.1)['gate'])
+        self.assertIn('地图定位无数据', state.heartbeat(3.1))
+
+    def test_click_and_start_rejection_stay_visible_without_repeated_spam(self):
+        state = watch.PatrolConsole()
+        state.update('mission', {'phase':'idle','total':3,'completed':0,
+            'start_blockers':['旧地图定位尚未通过'], 'last_command':
+            {'seq':4,'command':'start','accepted':False,'message':'请在一楼设置初始位置'}}, 1.)
+        lines = state.changes(1.)
+        self.assertTrue(any('开始被拒绝：请在一楼设置初始位置' in line for line in lines))
+        self.assertTrue(any('0/3 点' in line for line in lines))
+        self.assertIn('旧地图定位尚未通过', state.heartbeat(1.2))
+        self.assertEqual(state.changes(1.2), [])
+        state.update('mission', {'phase':'running','total':3,'completed':1,
+                                'reason':'沿楼梯路线巡检'}, 1.3)
+        changed = state.changes(1.3)
+        self.assertTrue(any('正在巡检' in line and '1/3 点' in line for line in changed))
+
+    def test_plain_reason_and_json_ack_are_readable(self):
+        state = watch.PatrolConsole()
+        state.update('map_status', '等待初始位置\n请在地图标记机器狗', 1.)
+        state.update('ack', '{"seq":3,"command":"goal","accepted":true,"message":"已添加第 3 个点"}', 1.)
+        self.assertIn('等待初始位置 请在地图标记机器狗', state.rows(1.)['map'])
+        self.assertIn('#3 添加目标已接收：已添加第 3 个点', state.rows(1.)['ack'])
+        state.update('sensor_valid', 'true', 1.)
+        self.assertIn('格式错误', state.rows(1.)['sensor'])
+
+    def test_active_mission_and_fault_reason_take_priority_over_start_blockers(self):
+        state = watch.PatrolConsole()
+        for phase, label in (('running','正在巡检'), ('aligning','正在对齐朝向'),
+                             ('preparing','正在规划'), ('ready','正在预检')):
+            state.update('mission', {'phase':phase, 'reason':'当前阶段工作中',
+                'start_blockers':['任务已经启动，不可再次开始'], 'last_operator_error':'旧操作错误'}, 1.)
+            self.assertEqual(state.blockers(1.), label+'：当前阶段工作中')
+            self.assertNotIn('不可再次开始', state.heartbeat(1.))
+        state.update('mission', {'phase':'fault', 'reason':'定位超时，已停止',
+                                'start_blockers':['请先添加目标']}, 1.)
+        self.assertEqual(state.blockers(1.), '故障停止：定位超时，已停止')
+
+    def test_module_has_no_robot_command_or_service_interfaces(self):
+        tree = ast.parse(PATH.read_text())
+        calls = {node.func.attr for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+        self.assertFalse(calls & {'create_publisher','publish','create_client','call_async',
+                                 'create_service','system','Popen','run'})
+
+
+if __name__ == '__main__':
+    unittest.main()

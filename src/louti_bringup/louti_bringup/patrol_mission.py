@@ -269,10 +269,16 @@ def main(args=None):
             elif status.get('map_id') != self.map.map_id or status.get('session_id') != self.session:
                 blockers.append('地图定位与当前地图或建图会话不一致，需要重新设置初始位姿')
             elif not self.map_valid or not 0 <= now-self.map_valid_rx <= .5:
-                if not status.get('seed_floor'):
+                detail = str(status.get('seed_error') or status.get('reason') or '').strip()
+                if status.get('seed_error') or status.get('seed_status') == 'rejected':
+                    blockers.append('地图初始位姿未通过：' + (detail or '请查看最新定位状态'))
+                elif not status.get('seed_floor') and status.get('initial_pose_mode') == 'saved-start':
+                    blockers.append('等待实时机身位姿，随后自动采用保存起点定位')
+                elif not status.get('seed_floor'):
                     blockers.append('尚未设置地图初始位姿：先选机器狗所在楼层，用定位工具点当前位置并拖出朝向')
                 else:
-                    blockers.append('地图匹配尚未通过；请检查初始位置和朝向，等待定位状态变为有效')
+                    blockers.append('地图匹配尚未通过：' + detail if detail else
+                        '地图匹配尚未通过；请检查初始位置和朝向，等待定位状态变为有效')
             elif self.alignment is None or not 0 <= now-self.alignment_rx <= .5:
                 blockers.append('地图坐标变换尚未就绪，请等待定位完成')
             if not self.ownership_valid():
