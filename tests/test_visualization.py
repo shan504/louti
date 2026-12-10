@@ -96,7 +96,7 @@ class VisualizationTests(unittest.TestCase):
         receive = display_method('cloud', namespace)
         process = display_method('process_cloud', namespace)
         node = SimpleNamespace(pending_cloud=None, cloud_stamp=None,
-                               clouds=RollingCloud(max_points=100000))
+                               ground=None, clouds=RollingCloud(max_points=100000))
         receive(node, b'old')
         receive(node, b'new')
         self.assertEqual(decoded, [])
@@ -121,6 +121,23 @@ class VisualizationTests(unittest.TestCase):
         self.assertEqual(len(sent), 3)
         refresh(node, True, 59.5)
         self.assertEqual(len(sent), 4)
+
+    def test_ground_tf_precedes_historical_clouds_and_shifts_whole_world(self):
+        sent = []
+        node = SimpleNamespace(ground=SimpleNamespace(z=-.55),
+                               ground_pub=SimpleNamespace(publish=sent.append))
+        def make_tf():
+            return SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0)),
+                transform=SimpleNamespace(translation=SimpleNamespace(x=0., y=0., z=0.),
+                                          rotation=SimpleNamespace(x=0., y=0., z=0., w=0.)))
+        publish = display_method('publish_ground', {'WORLD': 'louti_world', 'GROUND': 'louti_ground',
+            'TransformStamped': make_tf, 'TFMessage': lambda **kw: SimpleNamespace(**kw)})
+        publish(node)
+        tf = sent[0].transforms[0]
+        self.assertEqual((tf.header.frame_id, tf.child_frame_id), ('louti_world', 'louti_ground'))
+        self.assertEqual((tf.header.stamp.sec, tf.header.stamp.nanosec), (0, 0))
+        self.assertEqual(tf.transform.translation.z, -.55)
+        self.assertEqual(tf.transform.rotation.w, 1.)
 
 
 if __name__ == '__main__':

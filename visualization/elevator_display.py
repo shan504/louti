@@ -46,6 +46,7 @@ def create_display_node():
 
     return IndoorDisplay(
         node_name='louti_elevator_display', clouds=ElevatorDenseCloud(),
+        ground_state_dir='/display-state',
         input_decode_hz=10., cloud_publish_sec=3.5,
         cloud_status={
             'backend': 'elevator_lio', 'window_seconds': None,

@@ -17,7 +17,7 @@ bash scripts/elevator.sh logs
 
 新镜像 `louti:elevator`，仍使用独立室内容器 `louti-indoor`。每次地图、处理后扫描帧、配置快照、轨迹和日志保存至 `runtime/elevator/run_*`。Python、标定和面板修改从仓库只读挂载，后续无需反复编译；仅修改 C++/依赖时才需重建该增量镜像。
 
-完整命令见 [室内楼梯测试](docs/STAIRS_MAPPING.md)。原 Go2 面板布局保留，固定坐标系 `louti_world`，点云 `/louti/visualization/dense_cloud`，模型 `/louti/visualization/go2_model`。旧面板中的农场导航按钮还未映射到本工程，不能把保留布局视为已完成按钮适配。通过静止建图与遥控楼梯验证后，当前会话的 `scripts/louti record/navigate/arm` 接口可用于后续 SCAN 适配测试；默认不自动导航，不自动切步态。
+完整命令见 [室内楼梯测试](docs/STAIRS_MAPPING.md)。原 Go2 面板布局保留，Elevator 显示/固定坐标系选择 `louti_ground`、关闭跟随，点云 `/louti/visualization/dense_cloud`，模型 `/louti/visualization/go2_model`。地面参考把模型、点云和轨迹一起对齐网格，保留真实三维高度，按建图会话保存；更新显示只执行 `bash scripts/elevator.sh view`，不用编译或重启建图。旧面板中的农场导航按钮还未映射到本工程，不能把保留布局视为已完成按钮适配。通过静止建图与遥控楼梯验证后，当前会话的 `scripts/louti record/navigate/arm` 接口可用于后续 SCAN 适配测试；默认不自动导航，不自动切步态。
 
 农场 LIO-SAM 核心的独立复制入口 `scripts/stairs_mapping.sh` 保留为备用对照，来源见 [副本清单](vendor/farm_noetic/README.md)；不要与 Elevator-LIO 同时占用雷达。原 ROS2 FAST-LIO 入口也保留，下面旧安装章节主要描述该入口。**源码测试不等同于目标 Go2 上完成编译或爬楼实测。**
 

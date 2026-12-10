@@ -19,15 +19,18 @@ from visualization_msgs.msg import Marker
 from tf2_msgs.msg import TFMessage
 from louti_bringup.geometry import load_mount, imu_from_lidar, transform, body_pose, matrix_quaternion
 from display_core import RollingCloud, decode_cloud, read_mesh
+from ground_reference import GroundReference
 
 WORLD = 'louti_world'
+GROUND = 'louti_ground'
 MODEL_FRAME = 'louti_visual_body'
 PREFIX = '/louti/visualization/'
 
 
 class IndoorDisplay(Node):
     def __init__(self, *, node_name='louti_diagnostic_display', clouds=None,
-                 input_decode_hz=5., cloud_publish_sec=1., cloud_status=None):
+                 input_decode_hz=5., cloud_publish_sec=1., cloud_status=None,
+                 ground_state_dir=None):
         if not 0 < input_decode_hz <= 10 or not .1 <= cloud_publish_sec <= 60:
             raise ValueError('Display processing and publishing rates must be bounded')
         super().__init__(node_name)
@@ -45,14 +48,18 @@ class IndoorDisplay(Node):
         self.cloud_stamp, self.session = None, None
         self.cloud_header = None
         self.pending_cloud = None
+        self.ground = GroundReference(ground_state_dir) if ground_state_dir else None
         self.last_mesh_state, self.last_mesh_publish, self.model_subscribers = None, 0., 0
         self.model_pub = self.create_publisher(Marker, PREFIX + 'go2_model',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.tf_pub = self.create_publisher(TFMessage, PREFIX + 'tf', 2)
+        self.ground_pub = self.create_publisher(TFMessage, PREFIX + 'tf_static',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)) if self.ground else None
         self.label_pub = self.create_publisher(Marker, PREFIX + 'label', 2)
         self.cloud_pub = self.create_publisher(PointCloud2, PREFIX + 'dense_cloud', qos_profile_sensor_data)
         self.status_pub = self.create_publisher(String, PREFIX + 'status', 2)
         vertices, colors = read_mesh(Path(__file__).parent / 'assets/go2/standing.npz')
+        self.mesh_vertices = vertices
         self.models = {}
         for valid in (False, True):
             model = Marker()
@@ -85,6 +92,13 @@ class IndoorDisplay(Node):
             f'cloud publication every {cloud_publish_sec:g} s; {self.cloud_status}. No control outputs.')
 
     def new_session(self, msg):
+        if self.ground is not None and msg.data != self.session:
+            self.ground.set_session(msg.data)
+            # Never associate a pre-session body sample with the new origin.
+            self.pose, self.odom_rx = None, 0.
+            self.pending_cloud = None
+            self.clouds.clear()
+            self.cloud_stamp, self.cloud_header = None, None
         if self.session is not None and msg.data != self.session:
             deleted = Marker()
             deleted.header.frame_id = WORLD
@@ -140,12 +154,30 @@ class IndoorDisplay(Node):
         self.cloud_rx = received
         self.clouds.add(points, self.cloud_rx)
         self.cloud_stamp, self.cloud_header = stamp, copy.deepcopy(msg.header)
+        if (self.ground is not None and self.ground.z is None and self.pose is not None
+                and time.monotonic() - self.odom_rx < .5):
+            p, q = self.pose.position, self.pose.orientation
+            self.ground.observe(transform([p.x, p.y, p.z], [q.x, q.y, q.z, q.w]),
+                                self.mesh_vertices, points)
+
+    def publish_ground(self):
+        if self.ground is None or self.ground.z is None:
+            return
+        ground_tf = TransformStamped()
+        ground_tf.header.frame_id = WORLD
+        # Zero-stamp constant reference also works for clients treating custom
+        # TFMessage topics as dynamic: it precedes every source cloud/path stamp.
+        ground_tf.child_frame_id = GROUND
+        ground_tf.transform.translation.z = self.ground.z
+        ground_tf.transform.rotation.w = 1.
+        self.ground_pub.publish(TFMessage(transforms=[ground_tf]))
 
     def draw_model(self):
         now = time.monotonic()
         fresh = self.pose is not None and now - self.odom_rx < .5
         valid = fresh and self.valid and now - self.valid_rx < .5
         stamp = self.get_clock().now().to_msg()
+        self.publish_ground()
         if self.pose is not None:
             visual_tf = TransformStamped()
             visual_tf.header.frame_id, visual_tf.header.stamp = WORLD, stamp
@@ -178,6 +210,9 @@ class IndoorDisplay(Node):
             **self.cloud_status, 'points': self.clouds.count,
             'input_decode_max_hz': self.input_decode_hz,
             'cloud_publish_hz': 1. / self.cloud_publish_sec, 'model_tf_hz': 2.,
+            'display_frame': GROUND if self.ground is not None else WORLD,
+            'ground_world_z': self.ground.z if self.ground is not None else None,
+            'ground_method': self.ground.method if self.ground is not None else None,
             'frame': WORLD, 'pose_smoothing': False})))
 
     def refresh_mesh(self, valid, now):

@@ -73,6 +73,7 @@ case "$1" in
     [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.backend"}}' "$container")" == elevator ]] || die 'Start the Elevator-LIO runtime first.'
     [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]] || die 'The Elevator-LIO runtime has stopped. Read its logs first.'
     docker image inspect louti:foxglove >/dev/null 2>&1 || die 'Existing indoor louti:foxglove image is required.'
+    mkdir -p "$root/runtime/elevator/display"
     if docker inspect louti-foxglove >/dev/null 2>&1; then
       owned louti-foxglove
       [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.component"}}' louti-foxglove)" == foxglove ]] || die 'Unexpected component owns louti-foxglove.'
@@ -99,9 +100,10 @@ PY
       -e HOME=/tmp/louti-display -e ROS_HOME=/tmp/louti-display/ros -e ROS_LOG_DIR=/tmp/louti-display/log \
       "${args[@]}" --mount "type=bind,src=$root/config,dst=/project-config,readonly" \
       --mount "type=bind,src=$root,dst=/project-code,readonly" \
+      --mount "type=bind,src=$root/runtime/elevator/display,dst=/display-state" \
       --entrypoint /bin/bash louti:foxglove /project-code/docker/elevator-entrypoint.sh \
       bash /project-code/visualization/elevator_run.sh
-    printf '%s\n' 'Foxglove: ws://192.168.1.230:8766 | existing Go2 panel | louti_world | /louti/visualization/dense_cloud + go2_model'
+    printf '%s\n' 'Foxglove: ws://192.168.1.230:8766 | existing Go2 panel | display/fixed frame: louti_ground; follow: off | /louti/visualization/dense_cloud + go2_model'
     ;;
   stop)
     owned "$container"
