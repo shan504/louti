@@ -7,9 +7,12 @@ an epoch anchor would therefore add that latency to later IMU stamps. Preserve
 the supplied ROS stamps and timebase with zero offset. A different sensor epoch
 is unsupported: fix the source clock instead of shifting a live mapping session.
 Startup drains old packets without output until both streams remain fresh for a
-bounded settling interval. Once output starts, any clock discontinuity or stale
-active stream latches a fault; restart the mapping session after fixing its
-cause. IMU values and point offsets are intact.
+bounded settling interval. Once output starts, validate source age when each
+packet arrives and check stream silence using monotonic receipt times. Do not
+re-age a previously accepted scan between arrivals: its first-point stamp already
+includes accumulation/transport delay. Clock discontinuities, invalid incoming
+packets and actual stream timeouts still latch a fault. IMU values and point
+offsets are intact. Downstream odometry/command freshness remains independent.
 
 Core classes deliberately have no ROS dependency so timing failures can be tested
 without starting hardware or publishing movement.
@@ -152,12 +155,28 @@ class SensorClock:
     def _check_age(self, stream: str, stamp_ns: int, now_ros_ns: int) -> bool:
         age = now_ros_ns - stamp_ns
         if age > self.max_age_ns:
-            return self._fail(f"{stream} stamp is stale in ROS time; source stamps must "
+            return self._fail(f"{stream} stamp is stale in ROS time; "
+                              f"arrival_age={age / NS:.3f}s, limit={self.max_age_ns / NS:.3f}s; source stamps must "
                               "share the ROS epoch (automatic epoch rebasing is unsupported)")
         if age < -self.max_future_ns:
-            return self._fail(f"{stream} stamp is in the future in ROS time; source stamps "
+            return self._fail(f"{stream} stamp is in the future in ROS time; "
+                              f"arrival_age={age / NS:.3f}s, future_limit={self.max_future_ns / NS:.3f}s; source stamps "
                               "must share the ROS epoch (automatic epoch rebasing is unsupported)")
         return True
+
+    def _receipt_timeout(self, ros_ns: int, mono_ns: int) -> str:
+        """Name the missing stream, separately from source age on arrival."""
+        expired = []
+        for stream, received in self._last_receipt.items():
+            gap = mono_ns - received
+            if gap > self.timeout_ns:
+                source = self._last_source[stream]
+                expired.append(
+                    f"{stream}: receipt_gap={gap / NS:.3f}s "
+                    f"> {self.timeout_ns / NS:.3f}s, "
+                    f"last_source_age={(ros_ns - source) / NS:.3f}s")
+        return ("Sensor stream timed out (stale receipt); " + "; ".join(expired) +
+                "; restart the mapping session" if expired else "")
 
     def _align(self, sample: Sample, now_ros_ns: int) -> AlignedSample | None:
         assert self.offset_ns is not None
@@ -197,10 +216,9 @@ class SensorClock:
             self._fail("IMU packet unexpectedly has a LiDAR timebase")
             return []
         # A paused publisher must not resume the same live map automatically.
-        if self._ever_healthy and any(
-                sample.mono_ns - previous_receipt > self.timeout_ns
-                for previous_receipt in self._last_receipt.values()):
-            self._fail("Sensor stream timed out; restart the mapping session")
+        timeout = self._receipt_timeout(sample.ros_ns, sample.mono_ns)
+        if self._ever_healthy and timeout:
+            self._fail(timeout)
             return []
         self._last_source[sample.stream] = sample.source_ns
         self._last_receipt[sample.stream] = sample.mono_ns
@@ -251,16 +269,22 @@ class SensorClock:
             return False
         if set(self._last_aligned) != {"lidar", "imu"}:
             return False
-        return all(0 <= mono_ns - self._last_receipt[name] <= self.timeout_ns and
-                   -self.max_future_ns <= ros_ns - self._last_aligned[name] <= self.max_age_ns
+        # Source stamps passed _check_age at receipt (and buffered IMUs passed
+        # again at release). A 450 ms-old scan arriving every 100 ms is valid;
+        # rechecking its stamp at +90 ms used to latch the entire sensor relay
+        # permanently even while 200 Hz IMU and 10 Hz LiDAR kept arriving.
+        # Only a real receive gap is a stream timeout. This is relay health,
+        # not permission to move on an old LIO pose; that has its own watchdog.
+        return all(0 <= mono_ns - self._last_receipt[name] <= self.timeout_ns
                    for name in ("lidar", "imu"))
 
     def healthy(self, ros_ns: int, mono_ns: int) -> bool:
         if not self._check_clock(ros_ns, mono_ns):
             return False
+        timeout = self._receipt_timeout(ros_ns, mono_ns)
+        if self._ever_healthy and timeout:
+            return self._fail(timeout)
         fresh = self._fresh(ros_ns, mono_ns)
-        if self._ever_healthy and not fresh:
-            return self._fail("Sensor stream became stale; restart the mapping session")
         self._ever_healthy = self._ever_healthy or fresh
         return fresh
 
@@ -494,6 +518,7 @@ def main(args=None):
             self.reported_fault = ""
             self.status.publish(Bool(data=False))
             self.get_logger().info("RAW_CDR_PASSTHROUGH: raw CDR passthrough 已启用; LiDAR + IMU, zero offset, no Python point conversion")
+            self.get_logger().info("SENSOR_RECEIPT_WATCHDOG: 校验每包到达时的时间戳；断流按实际收包间隔判断，不重复判定缓存帧过期")
             self.get_logger().info("Waiting for fresh LiDAR/IMU startup data; sensor output is gated")
 
         def receive(self, stream, msg):

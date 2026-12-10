@@ -203,7 +203,56 @@ class SensorClockTests(unittest.TestCase):
         clock = self.ready()
         self.assertFalse(clock.healthy(self.ROS + 600_000_000, self.MONO + 600_000_000))
         self.assertIn("stale", clock.fault)
+        self.assertIn("lidar: receipt_gap=0.600s > 0.500s", clock.fault)
+        self.assertIn("imu: receipt_gap=0.590s > 0.500s", clock.fault)
         self.assertEqual(clock.accept(self.packet(dt=650_000_000)), [])
+
+    def test_continuous_delayed_scans_do_not_expire_between_packets(self):
+        # 10 Hz LiDAR with 450 ms first-point age, 200 Hz IMU, and heartbeats
+        # just before the next packet. Every packet meets the original budget.
+        # The old heartbeat re-aged the previous LiDAR and latched at 504 ms.
+        clock = SensorClock()
+        for i in range(401):
+            dt = i * 5_000_000
+            if i % 20 == 0:
+                sample = self.packet('lidar', dt=dt, source_dt=dt-450_000_000)
+                rows = clock.accept(sample)
+                self.assertEqual(rows[-1].stamp_ns, sample.source_ns)
+                self.assertEqual(rows[-1].timebase_ns, sample.timebase_ns)
+            sample = self.packet('imu', dt=dt, source_dt=dt-2_000_000)
+            rows = clock.accept(sample)
+            self.assertEqual(rows[-1].stamp_ns, sample.source_ns)
+            self.assertTrue(clock.healthy(self.ROS+dt+4_000_000, self.MONO+dt+4_000_000),
+                            clock.fault)
+        self.assertEqual(clock.fault, '')
+        self.assertEqual(clock.offset_ns, 0)
+
+    def test_continuous_arrivals_cannot_hide_an_incoming_old_packet(self):
+        clock = SensorClock()
+        clock.accept(self.packet('lidar', source_dt=-450_000_000))
+        clock.accept(self.packet('imu', dt=1_000_000))
+        self.assertTrue(clock.healthy(self.ROS+90_000_000, self.MONO+90_000_000))
+        self.assertEqual(clock.accept(self.packet('lidar', dt=100_000_000,
+                                                 source_dt=-401_000_000)), [])
+        self.assertIn('arrival_age=0.501s, limit=0.500s', clock.fault)
+        self.assertEqual(clock.accept(self.packet('imu', dt=101_000_000)), [])
+
+    def test_actual_lidar_silence_is_detected_while_imu_continues(self):
+        clock = self.ready()
+        for i in range(3, 101):
+            dt = i * 5_000_000
+            self.assertTrue(clock.accept(self.packet('imu', dt=dt)))
+        self.assertEqual(clock.accept(self.packet('imu', dt=505_000_000)), [])
+        self.assertIn('lidar: receipt_gap=0.505s', clock.fault)
+        self.assertNotIn('imu: receipt_gap=', clock.fault)
+
+    def test_actual_imu_silence_is_detected_while_lidar_continues(self):
+        clock = self.ready()
+        for i in range(1, 6):
+            self.assertTrue(clock.accept(self.packet('lidar', dt=i*100_000_000)))
+        self.assertFalse(clock.healthy(self.ROS+511_000_000, self.MONO+511_000_000))
+        self.assertIn('imu: receipt_gap=0.501s', clock.fault)
+        self.assertNotIn('lidar: receipt_gap=', clock.fault)
 
     def test_callback_detects_timeout_even_if_timer_did_not_run(self):
         clock = self.ready()
@@ -453,6 +502,26 @@ class StartupSensorClockTests(unittest.TestCase):
         self.assertIn("stale", clock.fault)
         self.assertTrue(clock.active)
         self.assertEqual(self.feed(clock, start=2 * NS), [])
+
+    def test_startup_handover_keeps_valid_delayed_live_streams_open(self):
+        clock = StartupSensorClock()
+        output = []
+        for i in range(241):
+            dt = i * 5_000_000
+            output.extend(clock.accept(self.packet('imu', dt=dt, source_dt=dt-2_000_000)))
+            if i % 20 == 0:
+                output.extend(clock.accept(self.packet('lidar', dt=dt,
+                                                       source_dt=dt-450_000_000)))
+        self.assertTrue(output)
+        self.assertTrue(clock.active)
+        for i in range(21):
+            dt = 1_300_000_000 + i*100_000_000
+            for stream, age in [('imu', 2_000_000), ('lidar', 450_000_000)]:
+                sample = self.packet(stream, dt=dt, source_dt=dt-age)
+                self.assertTrue(clock.accept(sample), clock.fault)
+            self.assertTrue(clock.healthy(self.ROS+dt+90_000_000,
+                                          self.MONO+dt+90_000_000), clock.fault)
+        self.assertEqual(clock.fault, '')
 
     def test_invalid_startup_parameters_rejected(self):
         for kwargs in ({"startup_warmup_sec": 0}, {"startup_warmup_sec": float("nan")},
