@@ -72,22 +72,61 @@ class PatrolLayoutTests(unittest.TestCase):
                 # squeeze the operator's actual button out of short panels.
                 self.assertIs(panels[key]['advancedView'],False)
 
-    def test_map_workspace_is_larger_than_auxiliary_camera(self):
-        areas={}
-        def visit(tree,area=1.0):
+    def test_publish_controls_have_usable_height_after_browser_chrome_and_splitters(self):
+        # Area percentages missed a real failure: short Publish panels showed
+        # only titles, so clicking "二楼" did not activate the hidden button.
+        # Budget 96px for browser/app chrome and 4px for every split divider.
+        def dimensions(tree,width,height,out):
             if isinstance(tree,str):
-                areas[tree]=area
+                out[tree]=(width,height)
                 return
             fraction=tree.get('splitPercentage',50)/100
-            visit(tree['first'],area*fraction)
-            visit(tree['second'],area*(1-fraction))
-        visit(self.source['layout'])
-        self.assertGreater(areas['3D!g2initial'],.20)
-        self.assertGreater(areas['3D!g2goal'],.20)
-        self.assertLess(areas['Image!g2camera'],.025)
-        self.assertGreater(areas['Markdown!louti_queue'],.07)
+            if tree['direction']=='column':
+                dimensions(tree['first'],width,(height-4)*fraction,out)
+                dimensions(tree['second'],width,(height-4)*(1-fraction),out)
+            else:
+                dimensions(tree['first'],(width-4)*fraction,height,out)
+                dimensions(tree['second'],(width-4)*(1-fraction),height,out)
+        for screen_height,min_height in [(768,120),(900,150)]:
+            sizes={}
+            # A 1024px-wide screen with the settings sidebar open still has
+            # room for eight four-character action buttons in one tall row.
+            dimensions(self.source['layout'],760,screen_height-96,sizes)
+            for key,(width,height) in sizes.items():
+                if key.startswith('Publish!'):
+                    self.assertGreaterEqual(height,min_height,(screen_height,key,height))
+                    self.assertGreaterEqual(height-36-32,36,(key,'header/padding/button budget'))
+                    self.assertGreaterEqual(width,88,(key,width))
+            for key in ('Markdown!louti_state','Markdown!louti_feedback'):
+                self.assertGreaterEqual(sizes[key][1],155)
+            for key in ('3D!g2initial','3D!g2goal'):
+                self.assertGreaterEqual(sizes[key][1],210)
+                self.assertGreaterEqual(sizes[key][0],250)
+            self.assertLess(sizes['Image!g2camera'][1],sizes['3D!g2goal'][1]/3)
         self.assertTrue(self.source['configById']['3D!g2initial']['topics']['/louti/patrol/goals']['visible'])
         self.assertTrue(self.source['configById']['3D!g2goal']['topics']['/louti/patrol/floor_goals']['visible'])
+
+    def test_action_buttons_are_short_and_motion_warning_remains(self):
+        panels=self.source['configById']
+        self.assertEqual(panels['Publish!g2enable']['buttonText'],'开始巡检')
+        self.assertIn('会运动',panels['Publish!g2enable']['buttonTooltip'])
+        for key in module.layout_leaves(self.source['layout']):
+            if key.startswith('Publish!'):
+                self.assertLessEqual(len(panels[key]['buttonText']),4)
+        self.assertEqual(panels['Publish!louti_floor_2']['foxglovePanelTitle'],'切换楼层')
+
+    def test_validated_floor_overlay_is_visible_above_muted_context(self):
+        panels=self.source['configById']
+        right=panels['3D!g2goal']['topics']
+        self.assertTrue(right['/louti/patrol/floor_walkable']['visible'])
+        context=right['/louti/patrol/floor_cloud']
+        self.assertTrue(context['visible'])
+        self.assertEqual(context['colorMode'],'flat')
+        self.assertEqual(context['flatColor'],'#8f9aa066')
+        self.assertLess(context['pointSize'],1)
+        self.assertEqual(panels['3D!g2initial']['topics']['/louti/patrol/map_cloud']['colorMode'],'colormap')
+        self.assertIn('绿色可选区域',panels['Markdown!louti_help']['markdown'])
+        self.assertIn('没有绿色的区域不能选点',panels['Markdown!louti_help']['markdown'])
 
     def test_instructions_distinguish_selecting_publishing_and_acceptance(self):
         help_panel=self.source['configById']['Markdown!louti_help']
@@ -99,6 +138,20 @@ class PatrolLayoutTests(unittest.TestCase):
         self.assertIn('普通选择工具不会添加目标',text)
         self.assertIn('地图出现编号且队列增加',text)
         self.assertIn('操作反馈',text)
+
+    def test_normal_start_uses_saved_start_and_manual_pose_is_optional(self):
+        text=self.source['configById']['Markdown!louti_help']['markdown']
+        normal,optional=text.split('**可选校正**',1)
+        self.assertIn('无需手点初始位姿',normal)
+        self.assertIn('本次地图的建图起点',normal)
+        self.assertIn('朝向与建图开始时一致',normal)
+        self.assertIn('保持静止',normal)
+        self.assertLess(normal.index('放回起点'),normal.index('校准点位时钟'))
+        self.assertLess(normal.index('校准点位时钟'),normal.index('等待自动定位'))
+        self.assertLess(normal.index('等待自动定位'),normal.index('选楼层、加目标'))
+        self.assertNotIn('2D 位姿估计',normal)
+        self.assertIn('位置改变时可手动校正',optional)
+        self.assertIn('2D 位姿估计',optional)
 
 
 if __name__=='__main__':unittest.main()

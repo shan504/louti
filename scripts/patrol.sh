@@ -11,13 +11,33 @@ owned() {
     || die "$1 is not owned by the indoor project."
 }
 usage() {
-  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | start MAP_NAME | restart MAP_NAME | status | logs | stop | shutdown'
+  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | repair SOURCE_MAP NEW_MAP | start MAP_NAME | restart MAP_NAME | status | logs | stop | shutdown'
 }
 [[ $# -ge 1 ]] || { usage; exit 1; }
 action="$1"; shift
 docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the project runtime/bin on PATH.'
 [[ ! -L "$root/runtime" ]] || die 'The indoor runtime directory must not be a symlink.'
 case "$action" in
+  repair)
+    [[ $# -eq 2 ]] || die 'repair requires SOURCE_MAP and NEW_MAP.'
+    name_ok "$1"; name_ok "$2"
+    source_map="$root/runtime/patrol/maps/$1"
+    [[ -s "$source_map/metadata.json" && -s "$source_map/map.npz" && ! -L "$source_map" ]] || die 'Prepared source map is absent.'
+    [[ ! -e "$root/runtime/patrol/maps/$2" ]] || die 'Destination map exists; original and existing repaired maps are preserved.'
+    if docker inspect "$container" >/dev/null 2>&1; then
+      owned "$container"
+      [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]] || die 'Stop patrol first to preserve a stable goal queue.'
+    fi
+    docker image inspect "$image" >/dev/null 2>&1 || die 'Patrol image is absent.'
+    docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \
+      -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+      --mount "type=bind,src=$root,dst=/project-code,readonly" \
+      --mount "type=bind,src=$root/runtime,dst=/project-code/runtime" \
+      --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
+      python3 /project-code/scripts/repair_patrol_map.py \
+      --source "/project-code/runtime/patrol/maps/$1" --name "$2" --root /project-code --queue-name last_session
+    ;;
   restart)
     [[ $# -eq 1 ]] || die 'restart requires MAP_NAME.'
     name_ok "$1"
@@ -130,7 +150,7 @@ PY
       bash /project-code/scripts/patrol_run.sh
     printf '%s\n' '巡检界面已启动，运动保持禁用。连接 ws://192.168.1.230:8766；使用 visualization/foxglove_patrol.json。' \
       '先在运行 Foxglove 的同一台电脑打开 http://192.168.1.230:8767，完成点击时钟校准。' \
-      '先选机器狗所在楼层并设置初始位姿，定位就绪后添加目标，再明确点击开始巡检。' \
+      '机器狗放回建图起点并保持原朝向；正在自动匹配保存的起点，定位就绪后添加目标并点击开始巡检。' \
       '查看运行结果：bash scripts/patrol.sh logs'
     ;;
   logs|status)

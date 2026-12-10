@@ -15,6 +15,9 @@ class TestMap:
     floors=[{'id':'floor_1','label':'一楼','z':-.6},{'id':'floor_2','label':'二楼','z':3.0}]
     body_height=.4
     cloud=np.array([[0,0,-.6,5],[0,0,3.,6],[.2,.3,3.2,7]],dtype=np.float32)
+    nodes=np.array([[0.,0.,-.2],[1.,2.,3.4],[.2,.3,3.4],[.5,.5,1.5]])
+    node_floor=np.array([0,1,1,-1])
+    metadata={'resolution': .15}
     def snap_goal(self,floor,x,y):
         if not (0<=x<=3 and 0<=y<=3):
             raise ValueError('Unsupported target')
@@ -22,6 +25,9 @@ class TestMap:
     def floor_cloud(self,floor):
         z=next(f['z'] for f in self.floors if f['id']==floor)
         return self.cloud[np.abs(self.cloud[:,2]-z)<.5]
+    def floor_grid(self, floor):
+        return {'origin': [0., 0.], 'resolution': .15, 'width': 2, 'height': 2,
+                'data': np.zeros((2,2), dtype=np.int8)}
 
 
 class FloorSelectionTests(unittest.TestCase):
@@ -117,6 +123,39 @@ class FloorSelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             display.bounded_points(np.array([[1,2,np.nan,4]]))
 
+    def test_walkable_overlay_is_exact_selected_graph_nodes_without_stair_nodes(self):
+        original = self.map.nodes.copy()
+        self.selection.select('floor_2', 1_100_000_000)
+        _, _, cells, stats = self.selection.view()
+        np.testing.assert_array_equal(cells[:,:2], self.map.nodes[self.map.node_floor == 1,:2])
+        np.testing.assert_allclose(cells[:,2], .03)
+        np.testing.assert_array_equal(self.map.nodes, original)
+        self.assertEqual(stats['walkable_count'], 2)
+        self.assertEqual(stats['xy_bounds'], [.2, 1., .3, 2.])
+        self.assertIsNone(stats['error'])
+
+    def test_empty_new_floor_returns_clear_layers_never_previous_floor(self):
+        first = self.selection.view()
+        self.assertTrue(len(first[0]))
+        self.map.nodes = np.array([[0.,0.,-.2]])
+        self.map.node_floor = np.array([0])
+        self.selection.select('floor_2', 1_100_000_000)
+        cloud, grid, cells, stats = self.selection.view()
+        self.assertEqual(cloud.shape, (0,4))
+        self.assertEqual(cells.shape, (0,3))
+        np.testing.assert_array_equal(grid['data'], [[-1]])
+        self.assertEqual(stats['floor_id'], 'floor_2')
+        self.assertEqual(stats['walkable_count'], 0)
+        self.assertIn('清空楼层视图', stats['error'])
+
+    def test_grid_failure_clears_floor_layers_together(self):
+        self.map.floor_grid = lambda _: (_ for _ in ()).throw(ValueError('Floor view exceeds display budget'))
+        cloud, grid, cells, stats = self.selection.view()
+        self.assertEqual(len(cloud), 0)
+        self.assertEqual(len(cells), 0)
+        np.testing.assert_array_equal(grid['data'], [[-1]])
+        self.assertEqual(stats['error_detail'], 'Floor view exceeds display budget')
+
 
 class OperatorSummaryTests(unittest.TestCase):
     def setUp(self):
@@ -188,6 +227,27 @@ class OperatorSummaryTests(unittest.TestCase):
         message = display.operator_error_text('Click in the floor navigation panel with frame louti_selected_floor')
         self.assertIn('右侧', message)
         self.assertIn('发布点位', message)
+
+    def test_outside_walkable_rejection_keeps_measured_nearest_cell_details(self):
+        detail = '二楼：点击 (1.2,3.4)；最近可选位置 (0.2,0.3)，距离 3.26 米，超过 0.35 米范围。'
+        message = display.operator_error_text('Target is outside observed, footprint-supported free floor; choose a visible free cell\n' + detail)
+        self.assertIn('请点绿色区域', message)
+        self.assertIn(detail, message)
+        self.assertNotIn('Target is outside', message)
+
+    def test_queue_explains_actual_green_cell_count_bounds_and_empty_floor(self):
+        self.ui.update('mission', {'phase': 'idle', 'goals': []}, 10.)
+        self.ui.update('floor_view', {'walkable_count': 2, 'xy_bounds': [.2,1.,.3,2.], 'error': None}, 10.)
+        _, queue, _ = self.ui.texts(10.2)
+        self.assertIn('一楼可选绿色格：2 个', queue)
+        self.assertIn('X 0.20～1.00', queue)
+        self.assertIn('灰色点云仅供观察', queue)
+        self.selection.select('floor_2', 1_200_000_000)
+        self.ui.update('floor_view', {'walkable_count': 0, 'xy_bounds': None, 'error': '这一层没有可选地面'}, 10.3)
+        _, queue, _ = self.ui.texts(10.4)
+        self.assertIn('二楼可选绿色格：0 个', queue)
+        self.assertIn('这一层没有可选地面', queue)
+        self.assertNotIn('X 0.20～1.00', queue)
 
 
 if __name__=='__main__':unittest.main()

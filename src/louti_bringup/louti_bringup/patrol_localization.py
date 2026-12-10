@@ -53,6 +53,8 @@ def operator_reason(reason):
         'Saved-map localization audit or live sensor data is stale': '地图匹配或实时传感器数据已过期，等待连续三帧重新确认。',
         'Current scan is stale or has an unexpected frame': '当前雷达点云过期或参考系错误。',
         'Current body odometry is stale': '当前机身定位已过期，等待实时定位恢复。',
+        'Saved map start body pose is missing or invalid': '地图没有有效的原始起点位置和朝向，不能用坐标零点替代，请检查该地图导入结果。',
+        'Saved-start initialization requires verified sensor calibration': '保存地图与当前传感器标定尚未核对，不能使用保存起点初始化。',
         'ready': '定位已就绪，可以添加目标并准备巡检。',
         'ready; alignment frozen for mission': '定位已就绪，当前地图定位已为巡检锁定。',
     }
@@ -88,7 +90,8 @@ class SeedReceipt:
 
 
 def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
-                      cloud_age, odom_age, registration_running, last_match=None):
+                      cloud_age, odom_age, registration_running, last_match=None,
+                      initial_pose_mode='manual', initial_pose_source='manual'):
     """Expose which input is missing instead of a silent false validity flag."""
     waiting = []
     if tracker.session is None:
@@ -117,10 +120,16 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         phase, reason = 'waiting_lio', '等待新鲜有效的实时机身定位；当前不能确认地图位置。'
     elif tracker.seed is None:
         phase, reason = 'waiting_seed', operator_reason('Select a floor and set the initial robot pose')
+        if initial_pose_mode == 'saved-start' and initial_pose_source == 'saved_start':
+            reason = ('当前任务已锁定，请先停止任务，随后自动使用保存起点初始化。'
+                      if tracker.locked else
+                      '等待自动使用该地图记录的起点位置和朝向初始化，无需点击初始位姿。')
     elif 'lidar_cloud' in waiting:
         phase, reason = 'waiting_cloud', '已接受初始位姿，等待新鲜雷达点云进行地图匹配。'
     elif audit_stale:
         phase, reason = 'registration_rejected', operator_reason(detail)
+    elif tracker.matrix is None and last_match is None and not registration_running:
+        phase, reason = 'matching', '已接受初始位姿，等待下一帧雷达启动地图匹配。'
     elif ((last_match is not None and not last_match.accepted)
           or detail == 'Frozen map alignment no longer agrees with current scan'):
         phase, reason = 'registration_rejected', operator_reason(detail)
@@ -132,6 +141,15 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         phase, reason = 'matching', '已接受初始位姿，正在匹配当前扫描和保存地图。'
     else:
         phase, reason = 'registration_rejected', operator_reason(detail)
+    if initial_pose_source == 'saved_start':
+        if phase in ('matching', 'confirming'):
+            reason = '已自动采用该地图记录的起点位置和朝向。'+reason
+        elif phase == 'waiting_lio':
+            reason = ('等待新鲜有效的实时机身定位，恢复后自动使用保存起点初始化，无需点击初始位姿。'
+                      if tracker.seed is None else
+                      '已按保存起点初始化；等待新鲜有效的实时机身定位恢复，再继续核对地图定位。')
+        reason = reason.replace('请核对楼层、当前位置和箭头朝向', '请确认机器狗位于建图起点且朝向一致')
+        reason = reason.replace('请核对初始位置和朝向', '请确认机器狗位于建图起点且朝向一致')
     return {
         'phase': phase, 'reason': reason, 'reason_detail': detail,
         'seed_present': tracker.seed is not None, 'seed_status': receipt.status,
@@ -140,6 +158,7 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         'seed_error_detail': receipt.error,
         'seed_received_age_sec': max(0., now-receipt.received_at) if receipt.received_at is not None else None,
         'confirmations': len(tracker.confirmations), 'waiting_for': waiting,
+        'initial_pose_mode': initial_pose_mode, 'initial_pose_source': initial_pose_source,
     }
 
 
@@ -234,6 +253,52 @@ def validate_calibration(metadata, live_imu_lidar, live_body_lidar):
         saved = checked_transform(calibration[key])
         if not np.allclose(saved, checked_transform(expected), atol=1e-5, rtol=0.):
             raise ValueError('Saved map calibration differs from live hardware: '+key)
+
+
+class SavedStartSeeder:
+    """Opt-in stored-start assumption, once per live session, never map validity.
+
+    The operator states that each run starts at this map's recorded physical
+    position and heading. That supplies only the ICP candidate; registration
+    still has to pass the normal three-scan quality checks before use.
+    """
+    def __init__(self, metadata, floors, body_height, *, mode='manual', calibration_verified=False):
+        if mode not in ('manual', 'saved-start'):
+            raise ValueError('Unknown initial pose mode')
+        self.metadata, self.floors, self.body_height = metadata, floors, body_height
+        self.mode, self.calibration_verified = mode, calibration_verified
+        self.attempted_sessions, self.manual_sessions = set(), set()
+
+    def manual_override(self, session):
+        if session is not None:
+            self.manual_sessions.add(session)
+
+    def maybe_seed(self, tracker, receipt, now, *, world_body, live_valid, odom_age):
+        session = tracker.session
+        if (self.mode != 'saved-start' or session is None or session in self.attempted_sessions
+                or session in self.manual_sessions or tracker.seed is not None or tracker.locked
+                or world_body is None or not live_valid or not -.10 <= odom_age <= .30):
+            return None
+        # Mark the session before validation too: malformed metadata must not
+        # repeatedly reset state or drown diagnostics in automatic retry logs.
+        self.attempted_sessions.add(session)
+        receipt.received(now)
+        try:
+            if not self.calibration_verified:
+                raise ValueError('Saved-start initialization requires verified sensor calibration')
+            try:
+                start = self.metadata['start_body_pose']
+                saved_body = transform(start['position'], start['orientation'])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError('Saved map start body pose is missing or invalid') from exc
+            seed, floor = seed_alignment(saved_body, world_body, self.floors, self.body_height)
+            tracker.set_seed(seed)
+            receipt.accepted()
+            return floor
+        except (ValueError, TypeError) as exc:
+            receipt.rejected(str(exc))
+            tracker.reason = str(exc)
+            return None
 
 
 @dataclass
@@ -458,6 +523,8 @@ def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--map', required=True)
     parser.add_argument('--config', default='/project-config/local/robot.yaml')
+    parser.add_argument('--initial-pose-mode', choices=('manual', 'saved-start'), default='manual',
+                        help='saved-start assumes placement at the selected map\'s recorded start; ICP still verifies')
     options, ros_args = parser.parse_known_args(args)
     archive = PatrolMap(Path(options.map))
     cfg = robot_config(options.config)
@@ -482,6 +549,9 @@ def main(args=None):
             self.last_schedule, self.latest_match = -math.inf, None
             self.selected_floor = None
             self.seed_receipt = SeedReceipt()
+            self.saved_start = SavedStartSeeder(archive.metadata, archive.floors, archive.body_height,
+                mode=options.initial_pose_mode, calibration_verified=True)
+            self.initial_pose_source = 'saved_start' if options.initial_pose_mode == 'saved-start' else 'manual'
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.valid_pub = self.create_publisher(Bool, '/louti/patrol/localization_valid', 10)
             self.status_pub = self.create_publisher(String, '/louti/patrol/localization_status', 10)
@@ -511,6 +581,7 @@ def main(args=None):
                 self.latest_match = None
                 self.seed_receipt = SeedReceipt()
                 self.selected_floor = None
+                self.initial_pose_source = 'saved_start' if options.initial_pose_mode == 'saved-start' else 'manual'
 
         def on_body(self, msg):
             if msg.header.frame_id != WORLD_FRAME:
@@ -543,6 +614,8 @@ def main(args=None):
             self.tracker.locked = self.armed or self.mission_active
 
         def on_seed(self, msg):
+            self.saved_start.manual_override(self.tracker.session)
+            self.initial_pose_source = 'manual'
             self.seed_receipt.received(time.monotonic())
             try:
                 if msg.header.frame_id != MAP_FRAME:
@@ -564,6 +637,13 @@ def main(args=None):
 
         def tick(self):
             now, ros_now = time.monotonic(), self.ros_seconds()
+            floor = self.saved_start.maybe_seed(self.tracker, self.seed_receipt, now,
+                world_body=self.body, live_valid=self.live_valid and now-self.live_valid_rx < .5,
+                odom_age=ros_now-self.body_stamp)
+            if floor is not None:
+                self.selected_floor, self.initial_pose_source = floor, 'saved_start'
+                self.pending, self.latest_match = None, None
+                self.get_logger().info('已采用保存地图的原始起点位置和朝向，等待三帧地图匹配确认；未启用运动。')
             if self.future is not None and self.future.done():
                 try:
                     result = self.future.result()
@@ -605,7 +685,8 @@ def main(args=None):
             feedback = operator_feedback(self.tracker, self.seed_receipt, now,
                 valid=valid, body_present=self.body is not None, live_valid=live,
                 cloud_age=cloud_age, odom_age=odom_age,
-                registration_running=self.future is not None, last_match=self.latest_match)
+                registration_running=self.future is not None, last_match=self.latest_match,
+                initial_pose_mode=options.initial_pose_mode, initial_pose_source=self.initial_pose_source)
             match = self.latest_match
             def finite(value):
                 return float(value) if value is not None and math.isfinite(value) else None

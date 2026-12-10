@@ -57,14 +57,17 @@ def markdown_message(topic, title, size):
             'fontSize': size, 'foxglovePanelTitle': title}
 
 
-INSTRUCTIONS = '''[**首次打开：校准点位时钟**](http://192.168.1.230:8767)
+INSTRUCTIONS = '''**固定起点启动：无需手点初始位姿**
 
-用 Foxglove 所在电脑的浏览器打开；服务重启后重新校准。
+1. **放回起点**：机器狗放在本次地图的建图起点，朝向与建图开始时一致，保持静止。
+2. **校准点位时钟**：[点击打开校准页](http://192.168.1.230:8767)。用 Foxglove 所在电脑的浏览器打开；服务重启后重新校准。
+3. **等待自动定位**：确认顶部状态已显示定位有效，再开始巡检。
+4. **选楼层、加目标**：点蓝色楼层按钮，确认“当前楼层”已改变。激活右图发布箭头，选择 **2D 位姿**，在**绿色可选区域**点击并拖出朝向。地图出现编号且队列增加，才算成功；失败原因看“操作反馈”。
+5. **开始巡检**：点绿色按钮，查看上方是否接受或说明尚未满足的条件。
 
-1. **选楼层、定位**：点右图右上角发布箭头；右键或长按选 **2D 位姿估计**，在机器狗当前位置拖出朝向。
-2. **添加目标**：切换为 **2D 位姿**，按住拖出方向后松开。普通选择工具不会添加目标。
-3. **确认编号**：地图出现编号且队列增加，才算成功；失败原因看上方“操作反馈”。
-4. **开始巡检**：点绿色按钮；看上方是否接受，或显示尚未满足的条件。
+灰色点云仅供观察；没有绿色的区域不能选点。普通选择工具不会添加目标。
+
+**可选校正**：位置改变时可手动校正。右键或长按发布箭头，选 **2D 位姿估计**，在实际位置拖出朝向。
 '''
 
 
@@ -104,11 +107,13 @@ def patch_layout(source, floors=None):
         PREFIX+'goals': {'visible': True}, PREFIX+'route': {'visible': True,'lineWidth':.04},
     }
     panels[right].update(fixedFrame='louti_selected_floor', followTf='louti_selected_floor',
-                         foxglovePanelTitle='楼层选点 · 激活右上角发布箭头后拖出朝向')
+                         foxglovePanelTitle='绿色区域内选点 · 发布箭头拖出朝向')
     panels[right]['cameraState'].update(perspective=False, phi=0, thetaOffset=0)
     panels[right]['topics'] = {
         PREFIX+'floor_grid': {'visible':True,'colorMode':'map','alpha':.25},
-        PREFIX+'floor_cloud': cloud_style(), PREFIX+'floor_goals': {'visible':True},
+        PREFIX+'floor_cloud': {'visible':True,'pointSize':.7,'colorMode':'flat',
+                              'flatColor':'#8f9aa066','decayTime':0},
+        PREFIX+'floor_walkable': {'visible':True}, PREFIX+'floor_goals': {'visible':True},
         PREFIX+'floor_live_cloud': {'visible':True,'pointSize':2.,'colorMode':'flat',
                                     'flatColor':'#36e5ffff','decayTime':0},
         PREFIX+'floor_robot': {'visible':True},
@@ -119,7 +124,7 @@ def patch_layout(source, floors=None):
         'poseEstimateYDeviation':.3,'poseEstimateThetaDeviation':.26179939,
     }
     actions = {
-        'start': ('开始巡检（会运动）','#227b3a'),
+        'start': ('开始巡检','#227b3a'),
         'pause': ('暂停运动','#c52430'),
         'resume': ('继续巡检','#326bb7'),
         'cancel': ('取消巡检','#b76b12'),
@@ -150,6 +155,9 @@ def patch_layout(source, floors=None):
             key = 'Publish!louti_'+action
             action_keys[action] = key
             panels[key] = publish(PREFIX+'action',action,label,color)
+    for action,title in [('start','开始'),('pause','暂停'),('resume','继续'),('cancel','取消')]:
+        panels[action_keys[action]]['foxglovePanelTitle']=title
+    panels[action_keys['start']]['buttonTooltip']='开始巡检（会运动）'
     old_status = set()
     for key, panel in panels.items():
         if key.startswith('RawMessages!'):
@@ -162,12 +170,14 @@ def patch_layout(source, floors=None):
     for floor in floors:
         key='Publish!louti_'+str(floor['id'])
         panels[key]=publish(PREFIX+'floor',str(floor['id']),str(floor.get('label',floor['id'])))
+        panels[key]['foxglovePanelTitle']='切换楼层'
         floor_buttons.append(key)
     extras=[]
     for suffix,action,label in [('undo','undo','撤销末点'),('clear','clear','清空目标'),
                                ('save','save:patrol','保存路线'),('load','load:patrol','加载路线')]:
         key='Publish!louti_'+suffix
         panels[key]=publish(PREFIX+'action',action,label,'#607d8b')
+        panels[key]['foxglovePanelTitle']={'undo':'撤销','clear':'清空','save':'保存','load':'加载'}[suffix]
         extras.append(key)
     panels['Markdown!louti_state']=markdown_message(PREFIX+'ui_state','当前状态 · 先确认定位',18)
     panels['Markdown!louti_feedback']=markdown_message(PREFIX+'ui_feedback','操作反馈 · 添加点位 / 开始巡检',17)
@@ -179,18 +189,21 @@ def patch_layout(source, floors=None):
     # JSON diagnostics remain in configById but no longer consume the main view.
     auxiliary=[k for k in original_leaves if k in panels and k not in reserved
                and not k.startswith('Publish!louti_') and not k.startswith('Markdown!louti_')]
-    floor_view=split(row(floor_buttons),right,'column',10)
+    # Native Publish has a title bar plus body padding and a button. A compact
+    # row can show only the title even with advancedView=false. Reserve actual
+    # height: at a 768px screen minus 96px chrome, floors get ~132px and each
+    # action gets ~153px. Keep all actions in one row, never two short rows.
+    floor_view=split(row(floor_buttons),right,'column',37)
     map_views=split(left,floor_view,'row',48)
     side_bottom='Markdown!louti_help'
     if auxiliary:
         side_bottom=split(side_bottom,row(auxiliary),'column',80)
     side=split('Markdown!louti_queue',side_bottom,'column',52)
     workspace=split(map_views,side,'row',77)
-    controls=split(row([action_keys[a] for a in ('start','pause','resume','cancel')]),
-                   row(extras),'column',50)
-    body=split(workspace,controls,'column',82)
+    controls=row([action_keys[a] for a in ('start','pause','resume','cancel')]+extras)
+    body=split(workspace,controls,'column',70)
     header=split('Markdown!louti_state','Markdown!louti_feedback','row',52)
-    out['layout']=split(header,body,'column',17)
+    out['layout']=split(header,body,'column',24)
     out.pop('loutiPatrolLayout',None)
     return out
 

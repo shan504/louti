@@ -22,6 +22,11 @@ PREFIX = '/louti/patrol/'
 def operator_error_text(error):
     """Translate operator mistakes without changing the validation contract."""
     text = str(error)
+    outside = 'Target is outside observed, footprint-supported free floor; choose a visible free cell'
+    if text.startswith(outside):
+        # Keep map-supplied nearest-cell coordinates/distance when present.
+        details = text[len(outside):].strip().strip(';：:')
+        return '这里不在已验证的可选地面内，请点绿色区域；未添加目标。' + (' ' + details if details else '')
     translations = (
         ('Click in the floor navigation panel', '请在右侧“楼层地图”窗口发布点位，不要在整栋楼视图中发布。'),
         ('Floor changed after this click', '楼层已切换，这次旧点击未添加；等当前楼层显示后重新点选。'),
@@ -31,8 +36,16 @@ def operator_error_text(error):
         ('Expected a pose on the selected floor plane', '请在所选楼层地面上点位置，并拖动指定朝向。'),
         ('Invalid clicked pose', '点击位姿无效，请重新在地面上点位置并拖动指定朝向。'),
         ('Unsupported target', '此处没有已测得的可通行地面，请在清晰的道路中间重新点选。'),
+        ('Selected floor has no supported navigation cells', '这一层尚无已验证的可选地面，不能添加目标；需要检查该层地面提取结果。'),
+        ('Selected floor has no walkable cells', '这一层尚无已验证的可选地面，已清空楼层视图；需要检查该层地面提取结果。'),
+        ('Floor view exceeds display budget', '这一层视图超出显示容量，已清空该层显示；已有目标队列保留。'),
     )
-    return next((message for prefix, message in translations if text.startswith(prefix)), text)
+    for prefix, message in translations:
+        if text.startswith(prefix):
+            if prefix.startswith('Selected floor') and '\n' in text:
+                message += ' ' + text.split('\n', 1)[1]
+            return message
+    return text
 
 
 class OperatorSummary:
@@ -41,7 +54,7 @@ class OperatorSummary:
         self.selection = selection
         self.streams = {}
         self.received = {}
-        self.feedback = '先选机器人所在楼层，再用“2D 位姿估计”设置当前位置和朝向。'
+        self.feedback = '等待定位状态；定位通过后，在右侧所选楼层的绿色区域添加巡检点。'
         self.feedback_number = 0
         self.command_sequence = -1
         self.seed_sequence = -1
@@ -113,6 +126,17 @@ class OperatorSummary:
             queue = ['点位确认状态已超时；以下为最后收到的队列。'] if goals else ['等待巡检点位确认。']
         else:
             queue = ['已确认 %d 个巡检点（按编号执行）' % len(goals)]
+        floor_view = self.streams.get('floor_view')
+        if isinstance(floor_view, dict):
+            count = int(floor_view.get('walkable_count', 0))
+            queue.append('%s可选绿色格：%d 个' % (selected, count))
+            bounds = floor_view.get('xy_bounds')
+            if bounds is not None and count:
+                queue.append('范围：X %.2f～%.2f / Y %.2f～%.2f m' % tuple(bounds))
+            if floor_view.get('error'):
+                queue.append('**%s**' % floor_view['error'])
+            else:
+                queue.append('请点绿色区域；灰色点云仅供观察。')
         if not goals:
             queue.append('右侧地图选择“2D 位姿”，点位置并拖动朝向。')
             queue.append('添加成功后，这里和地图上会同时出现编号。')
@@ -200,6 +224,44 @@ class FloorSelection:
         points[:, 2] -= float(self.floor['z'])
         return points
 
+    def view(self):
+        """Prepare all floor layers together, never reuse the previous floor."""
+        floor = self.floor
+        resolution = float(getattr(self.map, 'metadata', {}).get('resolution', .15))
+        if not math.isfinite(resolution) or resolution <= 0:
+            resolution = .15
+        empty_grid = {'origin': [0., 0.], 'resolution': resolution,
+                      'width': 1, 'height': 1, 'data': np.full((1, 1), -1, dtype=np.int8)}
+        stats = {'floor_id': self.selected, 'walkable_count': 0, 'xy_bounds': None,
+                 'ground_z': float(floor['z']), 'error': None, 'error_detail': None}
+        try:
+            index = next(i for i, value in enumerate(self.map.floors) if value['id'] == self.selected)
+            nodes = np.asarray(self.map.nodes, dtype=float)
+            membership = np.asarray(self.map.node_floor)
+            if nodes.ndim != 2 or nodes.shape[1] != 3 or membership.shape != (len(nodes),):
+                raise ValueError('Saved floor navigation nodes are invalid')
+            selected = nodes[membership == index].copy()
+            if not len(selected):
+                raise ValueError('Selected floor has no walkable cells')
+            if not np.isfinite(selected).all():
+                raise ValueError('Saved floor navigation nodes are invalid')
+            stats['walkable_count'] = len(selected)
+            stats['xy_bounds'] = [float(selected[:,0].min()), float(selected[:,0].max()),
+                                  float(selected[:,1].min()), float(selected[:,1].max())]
+            cloud = self.cloud()
+            grid = self.map.floor_grid(self.selected)
+            width, height = int(grid['width']), int(grid['height'])
+            if width <= 0 or height <= 0 or np.asarray(grid['data']).shape != (height, width):
+                raise ValueError('Saved floor display grid is invalid')
+            # A plan-view overlay of precisely the graph's XY cell centers;
+            # no dilation, interpolation, distant snapping or extra free cells.
+            selected[:,2] = .03
+            return cloud, grid, selected, stats
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            stats['error_detail'] = str(exc)
+            stats['error'] = operator_error_text(exc)
+            return np.empty((0,4), dtype=np.float32), empty_grid, np.empty((0,3)), stats
+
     def status(self):
         return {'map_id': self.map.map_id, 'selected_floor': self.selected,
                 'selected_generation': self.generation,
@@ -214,7 +276,7 @@ def main(args=None):
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
-    from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
+    from geometry_msgs.msg import Point, PoseStamped, PoseWithCovarianceStamped, TransformStamped
     from nav_msgs.msg import OccupancyGrid, Odometry
     from sensor_msgs.msg import PointCloud2, PointField
     from std_msgs.msg import String, Bool
@@ -239,7 +301,7 @@ def main(args=None):
             self.ui = OperatorSummary(self.selection)
             self.operator_clock = OperatorClock(lambda: self.get_clock().now().nanoseconds)
             self.operator_clock.start_server(host='0.0.0.0', port=options.clock_port)
-            self.reason, self.last_goal = '选择楼层；先设置机器狗当前位姿，再添加巡检点。', None
+            self.reason, self.last_goal = '等待地图定位；请选择目标楼层，在绿色区域添加巡检点。', None
             self.error_detail = None
             self.last_seed_ns = self.last_goal_ns = 0
             self.mission_goals = []
@@ -250,6 +312,7 @@ def main(args=None):
             self.map_pub = self.create_publisher(PointCloud2, PREFIX+'map_cloud', latched)
             self.floor_pub = self.create_publisher(PointCloud2, PREFIX+'floor_cloud', latched)
             self.grid_pub = self.create_publisher(OccupancyGrid, PREFIX+'floor_grid', latched)
+            self.walkable_pub = self.create_publisher(MarkerArray, PREFIX+'floor_walkable', latched)
             self.tf_pub = self.create_publisher(TFMessage, PREFIX+'tf', latched)
             self.status_pub = self.create_publisher(String, PREFIX+'display_status', latched)
             self.ui_publishers = [self.create_publisher(String, PREFIX+name, latched)
@@ -286,8 +349,8 @@ def main(args=None):
             return out
 
         def refresh_floor(self):
-            self.floor_message = self.make_cloud(self.selection.cloud(), FLOOR_FRAME)
-            grid = saved_map.floor_grid(self.selection.selected)
+            cloud, grid, walkable, stats = self.selection.view()
+            floor_message = self.make_cloud(cloud, FLOOR_FRAME)
             out = OccupancyGrid()
             out.header.frame_id, out.header.stamp = FLOOR_FRAME, self.get_clock().now().to_msg()
             out.info.resolution = float(grid['resolution'])
@@ -295,11 +358,35 @@ def main(args=None):
             out.info.origin.position.x, out.info.origin.position.y = map(float, grid['origin'][:2])
             out.info.origin.orientation.w = 1.
             out.data = array('b', np.asarray(grid['data'], dtype=np.int8).reshape(-1).tobytes())
-            self.grid_message = out
+            clear = Marker()
+            clear.header.frame_id, clear.header.stamp = FLOOR_FRAME, self.get_clock().now().to_msg()
+            clear.action = Marker.DELETEALL
+            markers = [clear]
+            if len(walkable):
+                cells = Marker()
+                cells.header = copy.deepcopy(clear.header)
+                cells.ns, cells.id, cells.type, cells.action = 'verified_floor_cells', 0, Marker.CUBE_LIST, Marker.ADD
+                cells.pose.orientation.w = 1.
+                cells.scale.x = cells.scale.y = float(grid['resolution']) * .9
+                cells.scale.z = .025
+                cells.color.r, cells.color.g, cells.color.b, cells.color.a = .03, .95, .32, .95
+                cells.points = [Point(x=float(p[0]), y=float(p[1]), z=float(p[2])) for p in walkable]
+                markers.append(cells)
+            # Replace every cached layer only after all new layers are built.
+            # An empty/invalid floor produces explicit empty layers above.
+            self.floor_message, self.grid_message = floor_message, out
+            self.walkable_message, self.floor_stats = MarkerArray(markers=markers), stats
+            self.ui.update('floor_view', stats, time.monotonic())
+            if stats['error']:
+                self.error_detail, self.reason = stats['error_detail'], stats['error']
+                self.ui.event(self.reason)
             self.publish_floor_tf()
             self.floor_pub.publish(self.floor_message)
             self.grid_pub.publish(self.grid_message)
+            self.walkable_pub.publish(self.walkable_message)
+            self.live_cloud_pub.publish(self.make_cloud(np.empty((0,4), dtype=np.float32), FLOOR_FRAME))
             self.draw_goals()
+            self.draw_live()
             self.publish_status()
 
         def select_floor(self, msg):
@@ -539,7 +626,8 @@ def main(args=None):
             data = self.selection.status()
             clock = self.operator_clock.status()
             data.update(reason=self.reason, last_goal=self.last_goal, motion_command=False,
-                        operator_clock=clock, error_detail=self.error_detail)
+                        operator_clock=clock, error_detail=self.error_detail,
+                        floor_navigation=self.floor_stats)
             self.ui.update('clock', clock, time.monotonic())
             self.status_pub.publish(String(data=json.dumps(data, ensure_ascii=False)))
             for publisher, text in zip(self.ui_publishers, self.ui.texts(time.monotonic())):
@@ -551,6 +639,7 @@ def main(args=None):
                 self.map_pub.publish(self.map_message)
                 self.floor_pub.publish(self.floor_message)
                 self.grid_pub.publish(self.grid_message)
+                self.walkable_pub.publish(self.walkable_message)
                 self.map_subscribers = count
             self.publish_floor_tf()
             self.draw_live()

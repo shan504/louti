@@ -13,7 +13,7 @@ cleanup() {
   wait "${children[@]}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
-nice -n 5 python3 -m louti_bringup.patrol_localization --map /patrol-map &
+nice -n 5 python3 -m louti_bringup.patrol_localization --map /patrol-map --initial-pose-mode saved-start &
 children+=("$!")
 python3 -m louti_bringup.patrol_mission --map /patrol-map &
 children+=("$!")

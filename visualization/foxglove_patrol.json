@@ -112,11 +112,13 @@
         },
         "/louti/patrol/floor_cloud": {
           "visible": true,
-          "pointSize": 1.2,
-          "colorMode": "colormap",
-          "colorField": "z",
-          "colorMap": "turbo",
+          "pointSize": 0.7,
+          "colorMode": "flat",
+          "flatColor": "#8f9aa066",
           "decayTime": 0
+        },
+        "/louti/patrol/floor_walkable": {
+          "visible": true
         },
         "/louti/patrol/floor_goals": {
           "visible": true
@@ -144,17 +146,17 @@
         "poseEstimateThetaDeviation": 0.26179939
       },
       "fixedFrame": "louti_selected_floor",
-      "foxglovePanelTitle": "楼层选点 · 激活右上角发布箭头后拖出朝向"
+      "foxglovePanelTitle": "绿色区域内选点 · 发布箭头拖出朝向"
     },
     "Publish!g2enable": {
       "topicName": "/louti/patrol/action",
       "datatype": "std_msgs/msg/String",
       "value": "{\"data\": \"start\"}",
       "advancedView": false,
-      "buttonText": "开始巡检（会运动）",
+      "buttonText": "开始巡检",
       "buttonTooltip": "开始巡检（会运动）",
       "buttonColor": "#227b3a",
-      "foxglovePanelTitle": "开始巡检（会运动）"
+      "foxglovePanelTitle": "开始"
     },
     "Publish!g2stop": {
       "topicName": "/louti/patrol/action",
@@ -164,7 +166,7 @@
       "buttonText": "暂停运动",
       "buttonTooltip": "暂停运动",
       "buttonColor": "#c52430",
-      "foxglovePanelTitle": "暂停运动"
+      "foxglovePanelTitle": "暂停"
     },
     "Publish!g2cancel": {
       "topicName": "/louti/patrol/action",
@@ -174,7 +176,7 @@
       "buttonText": "取消巡检",
       "buttonTooltip": "取消巡检",
       "buttonColor": "#b76b12",
-      "foxglovePanelTitle": "取消巡检"
+      "foxglovePanelTitle": "取消"
     },
     "Image!g2camera": {
       "followTf": "map",
@@ -312,7 +314,7 @@
       "buttonText": "继续巡检",
       "buttonTooltip": "继续巡检",
       "buttonColor": "#326bb7",
-      "foxglovePanelTitle": "继续巡检"
+      "foxglovePanelTitle": "继续"
     },
     "Publish!louti_floor_1": {
       "topicName": "/louti/patrol/floor",
@@ -322,7 +324,7 @@
       "buttonText": "一楼",
       "buttonTooltip": "一楼",
       "buttonColor": "#326bb7",
-      "foxglovePanelTitle": "一楼"
+      "foxglovePanelTitle": "切换楼层"
     },
     "Publish!louti_floor_2": {
       "topicName": "/louti/patrol/floor",
@@ -332,7 +334,7 @@
       "buttonText": "二楼",
       "buttonTooltip": "二楼",
       "buttonColor": "#326bb7",
-      "foxglovePanelTitle": "二楼"
+      "foxglovePanelTitle": "切换楼层"
     },
     "Publish!louti_undo": {
       "topicName": "/louti/patrol/action",
@@ -342,7 +344,7 @@
       "buttonText": "撤销末点",
       "buttonTooltip": "撤销末点",
       "buttonColor": "#607d8b",
-      "foxglovePanelTitle": "撤销末点"
+      "foxglovePanelTitle": "撤销"
     },
     "Publish!louti_clear": {
       "topicName": "/louti/patrol/action",
@@ -352,7 +354,7 @@
       "buttonText": "清空目标",
       "buttonTooltip": "清空目标",
       "buttonColor": "#607d8b",
-      "foxglovePanelTitle": "清空目标"
+      "foxglovePanelTitle": "清空"
     },
     "Publish!louti_save": {
       "topicName": "/louti/patrol/action",
@@ -362,7 +364,7 @@
       "buttonText": "保存路线",
       "buttonTooltip": "保存路线",
       "buttonColor": "#607d8b",
-      "foxglovePanelTitle": "保存路线"
+      "foxglovePanelTitle": "保存"
     },
     "Publish!louti_load": {
       "topicName": "/louti/patrol/action",
@@ -372,7 +374,7 @@
       "buttonText": "加载路线",
       "buttonTooltip": "加载路线",
       "buttonColor": "#607d8b",
-      "foxglovePanelTitle": "加载路线"
+      "foxglovePanelTitle": "加载"
     },
     "Markdown!louti_state": {
       "renderMode": "message",
@@ -394,7 +396,7 @@
     },
     "Markdown!louti_help": {
       "renderMode": "static",
-      "markdown": "[**首次打开：校准点位时钟**](http://192.168.1.230:8767)\n\n用 Foxglove 所在电脑的浏览器打开；服务重启后重新校准。\n\n1. **选楼层、定位**：点右图右上角发布箭头；右键或长按选 **2D 位姿估计**，在机器狗当前位置拖出朝向。\n2. **添加目标**：切换为 **2D 位姿**，按住拖出方向后松开。普通选择工具不会添加目标。\n3. **确认编号**：地图出现编号且队列增加，才算成功；失败原因看上方“操作反馈”。\n4. **开始巡检**：点绿色按钮；看上方是否接受，或显示尚未满足的条件。\n",
+      "markdown": "**固定起点启动：无需手点初始位姿**\n\n1. **放回起点**：机器狗放在本次地图的建图起点，朝向与建图开始时一致，保持静止。\n2. **校准点位时钟**：[点击打开校准页](http://192.168.1.230:8767)。用 Foxglove 所在电脑的浏览器打开；服务重启后重新校准。\n3. **等待自动定位**：确认顶部状态已显示定位有效，再开始巡检。\n4. **选楼层、加目标**：点蓝色楼层按钮，确认“当前楼层”已改变。激活右图发布箭头，选择 **2D 位姿**，在**绿色可选区域**点击并拖出朝向。地图出现编号且队列增加，才算成功；失败原因看“操作反馈”。\n5. **开始巡检**：点绿色按钮，查看上方是否接受或说明尚未满足的条件。\n\n灰色点云仅供观察；没有绿色的区域不能选点。普通选择工具不会添加目标。\n\n**可选校正**：位置改变时可手动校正。右键或长按发布箭头，选 **2D 位姿估计**，在实际位置拖出朝向。\n",
       "fontSize": 14,
       "foxglovePanelTitle": "选点与定位操作"
     }
@@ -424,7 +426,7 @@
             },
             "second": "3D!g2goal",
             "direction": "column",
-            "splitPercentage": 10
+            "splitPercentage": 37
           },
           "direction": "row",
           "splitPercentage": 48
@@ -444,45 +446,45 @@
         "splitPercentage": 77
       },
       "second": {
-        "first": {
-          "first": "Publish!g2enable",
-          "second": {
-            "first": "Publish!g2stop",
-            "second": {
-              "first": "Publish!g2resume",
-              "second": "Publish!g2cancel",
-              "direction": "row",
-              "splitPercentage": 50.0
-            },
-            "direction": "row",
-            "splitPercentage": 33.333333333333336
-          },
-          "direction": "row",
-          "splitPercentage": 25.0
-        },
+        "first": "Publish!g2enable",
         "second": {
-          "first": "Publish!louti_undo",
+          "first": "Publish!g2stop",
           "second": {
-            "first": "Publish!louti_clear",
+            "first": "Publish!g2resume",
             "second": {
-              "first": "Publish!louti_save",
-              "second": "Publish!louti_load",
+              "first": "Publish!g2cancel",
+              "second": {
+                "first": "Publish!louti_undo",
+                "second": {
+                  "first": "Publish!louti_clear",
+                  "second": {
+                    "first": "Publish!louti_save",
+                    "second": "Publish!louti_load",
+                    "direction": "row",
+                    "splitPercentage": 50.0
+                  },
+                  "direction": "row",
+                  "splitPercentage": 33.333333333333336
+                },
+                "direction": "row",
+                "splitPercentage": 25.0
+              },
               "direction": "row",
-              "splitPercentage": 50.0
+              "splitPercentage": 20.0
             },
             "direction": "row",
-            "splitPercentage": 33.333333333333336
+            "splitPercentage": 16.666666666666668
           },
           "direction": "row",
-          "splitPercentage": 25.0
+          "splitPercentage": 14.285714285714286
         },
-        "direction": "column",
-        "splitPercentage": 50
+        "direction": "row",
+        "splitPercentage": 12.5
       },
       "direction": "column",
-      "splitPercentage": 82
+      "splitPercentage": 70
     },
     "direction": "column",
-    "splitPercentage": 17
+    "splitPercentage": 24
   }
 }

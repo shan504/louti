@@ -243,6 +243,11 @@ def detect_floors(cloud, trajectory, body_height=.4, floor_body_z=None):
         raise ValueError('Floor body levels must be finite and at least 0.5 m apart')
     floors = []
     for index, body_z in enumerate(levels):
+        if floors:
+            floors.append(_floor_from_reference(cloud, trajectory, body_z,
+                floors[0]['body_height'], f'floor_{index+1}',
+                ('一楼', '二楼')[index] if index < 2 else f'{index+1}楼'))
+            continue
         below = cloud[(cloud[:, 2] > body_z-.75) & (cloud[:, 2] < body_z-.15)]
         if len(below) < 30:
             raise ValueError(f'No measured ground beneath floor candidate body Z={body_z:.3f}')
@@ -283,6 +288,90 @@ def _floor_nodes(cloud, floor, radius=.22, resolution=GRID_RESOLUTION):
         keep &= cKDTree(obstacles).query(xy, workers=1)[0] > radius
     z = support[indices.reshape(-1, len(probes))[:, 0], 2] + body_height
     return np.column_stack((xy[keep], z[keep])), cells[keep]
+
+
+def _floor_from_reference(cloud, trajectory, body_z, reference_body_height,
+                          floor_id, label, max_body_height_change=.12):
+    """Select measured upper-floor support using the first floor's body height.
+
+    Repeated returns from a lower stair tread must not dominate a global height
+    histogram. Candidate planes must be near this floor's surveyed body poses,
+    consistent with the observed standing clearance, and pass the SAME footprint
+    and obstacle checks used by navigation. This does not manufacture free cells.
+    """
+    if not .15 <= reference_body_height <= .75 or not .02 <= max_body_height_change <= .12:
+        raise ValueError('Observed reference body clearance is invalid')
+    trace = np.asarray(trajectory)[np.abs(np.asarray(trajectory)[:, 2]-body_z) <= .15]
+    if not len(trace):
+        raise ValueError(f'{label}缺少对应高度的实测机身轨迹，不能自动修改地面高度')
+    trace = trace[spatial_trajectory(trace, .15)]
+    expected = body_z-reference_body_height
+    candidate = cloud[(np.abs(cloud[:, 2]-expected) <= max_body_height_change) &
+                      (cloud[:, 2] < body_z-.15) & (cloud[:, 2] > body_z-.75)]
+    if len(candidate):
+        candidate = candidate[cKDTree(trace[:, :2]).query(candidate[:, :2], workers=1)[0] <= .8]
+    if len(candidate) < 30:
+        raise ValueError(f'{label}轨迹附近没有与实测机身离地高度一致的地面，保留原地图')
+    bins = np.floor(candidate[:, 2]/.04).astype(np.int64)
+    choices = []
+    used = set()
+    for band in np.unique(bins):
+        patch = candidate[bins == band]
+        if len(patch) < 30 or len(np.unique(np.floor(patch[:, :2]/.15), axis=0)) < 20:
+            continue
+        ground = float(np.median(patch[:, 2]))
+        key = round(ground/.005)
+        if key in used:
+            continue
+        used.add(key)
+        floor = {'id': floor_id, 'label': label, 'z': ground, 'body_z': float(body_z),
+                 'body_height': float(body_z-ground)}
+        nodes, _ = _floor_nodes(cloud, floor)
+        if len(nodes) < 20:
+            continue
+        distance = cKDTree(nodes[:, :2]).query(trace[:, :2], workers=1)[0]
+        covered = int(np.count_nonzero(distance <= .35))
+        if covered < min(3, len(trace)):
+            continue
+        choices.append((covered, abs(floor['body_height']-reference_body_height), len(nodes), floor))
+    if not choices:
+        raise ValueError(f'{label}候选地面未通过原有脚底支撑和障碍净空检查，保留原地图')
+    most_covered = max(item[0] for item in choices)
+    supported = [item for item in choices if item[0] >= max(1, math.ceil(.9*most_covered))]
+    supported.sort(key=lambda item: (item[1], -item[0], -item[2]))
+    best = supported[0]
+    for other in supported[1:]:
+        if abs(other[3]['z']-best[3]['z']) > .10 and abs(other[1]-best[1]) < .03:
+            raise ValueError(f'{label}存在两个无法区分的支撑平面，保留原地图并检查地面高度')
+    result = best[3]
+    result['ground_selection'] = {'method': 'measured first-floor clearance and local surveyed support',
+        'reference_body_height': float(reference_body_height), 'allowed_height_change': float(max_body_height_change),
+        'survey_samples': len(trace), 'supported_survey_samples': best[0], 'validated_floor_cells': best[2]}
+    return result
+
+
+def repair_floor_levels(saved_map, floor_ids=None, max_body_height_change=.12):
+    """Return repaired floor metadata; never writes or changes the source map.
+
+    The first floor is the measured reference and is preserved exactly. Callers
+    must rebuild the graph into a NEW map archive before selecting this result.
+    """
+    floors = json.loads(json.dumps(saved_map.floors))
+    if len(floors) < 2:
+        raise ValueError('Map has no upper floor to repair')
+    reference = floors[0]
+    clearance = float(reference['body_z']-reference['z'])
+    if abs(clearance-float(reference['body_height'])) > 1e-6 or np.count_nonzero(saved_map.node_floor == 0) < 20:
+        raise ValueError('First-floor reference is inconsistent or lacks supported navigation cells')
+    selected = {floor['id'] for floor in floors[1:]} if floor_ids is None else set(floor_ids)
+    if not selected or not selected <= {floor['id'] for floor in floors[1:]}:
+        raise ValueError('Only existing upper floors may be repaired; first floor stays unchanged')
+    for index, floor in enumerate(floors):
+        if floor['id'] in selected:
+            updated = _floor_from_reference(saved_map.cloud, saved_map.trajectory, float(floor['body_z']),
+                clearance, floor['id'], floor.get('label', floor['id']), max_body_height_change)
+            floors[index] = dict(floor, **updated)
+    return floors
 
 
 def _clear_connector(cloud, cloud_tree, xy_tree, first, last, body_height,
@@ -382,10 +471,13 @@ def write_map(destination, cloud, trajectory, quaternions, floors, nodes, edges,
     if destination.exists():
         raise ValueError('Map name already exists; choose a new name (existing maps are never overwritten)')
     packed = [np.asarray(v) for v in (cloud, trajectory, quaternions, nodes, edges, node_floor)]
+    snap_limit = float(metadata.get('max_goal_snap_m', .35))
+    if not math.isfinite(snap_limit) or not .15 <= snap_limit <= .50:
+        raise ValueError('Goal click snap limit must be 0.15..0.50 m')
     result = dict(metadata, schema=MAP_SCHEMA, frame=FRAME, map_id=map_digest(packed, floors), floors=floors,
                   body_height=float(np.median([f['body_height'] for f in floors])),
                   resolution=GRID_RESOLUTION, footprint_radius_m=.22,
-                  max_goal_snap_m=.35, graph='observed floor support plus saved surveyed 3D stair trajectory',
+                  max_goal_snap_m=snap_limit, graph='observed floor support plus saved surveyed 3D stair trajectory',
                   start_body_pose={'position': trajectory[0].tolist(), 'orientation': quaternions[0].tolist()})
     destination.mkdir(parents=True)
     np.savez_compressed(destination / 'map.npz', cloud=packed[0], trajectory=packed[1],
@@ -403,6 +495,9 @@ class PatrolMap:
         self.map_id = self.metadata['map_id']
         self.floors = self.metadata['floors']
         self.body_height = float(self.metadata['body_height'])
+        self.max_goal_snap_m = float(self.metadata.get('max_goal_snap_m', .35))
+        if not math.isfinite(self.max_goal_snap_m) or not .15 <= self.max_goal_snap_m <= .50:
+            raise ValueError('Goal click snap limit must be 0.15..0.50 m')
         with np.load(self.directory / 'map.npz', allow_pickle=False) as data:
             self.cloud = data['cloud'].copy()
             self.trajectory = data['trajectory'].copy()
@@ -441,11 +536,15 @@ class PatrolMap:
         index = self.floors.index(floor)
         ids = np.flatnonzero(self.node_floor == index)
         if not len(ids):
-            raise ValueError('Selected floor has no supported navigation cells')
+            raise ValueError('Selected floor has no supported navigation cells\n'
+                             f"{floor.get('label', floor_id)}：可选地面单元为 0，当前楼层不能添加导航目标。")
         distances = np.linalg.norm(self.nodes[ids, :2] - [x, y], axis=1)
         nearest = int(np.argmin(distances))
-        if distances[nearest] > .35:
-            raise ValueError('Target is outside observed, footprint-supported free floor; choose a visible free cell')
+        if distances[nearest] > self.max_goal_snap_m:
+            safe = self.nodes[ids[nearest]]
+            raise ValueError('Target is outside observed, footprint-supported free floor; choose a visible free cell\n'
+                             f"{floor.get('label', floor_id)}：点击 ({x:.2f}, {y:.2f})；最近可选位置 "
+                             f"({safe[0]:.2f}, {safe[1]:.2f})，距离 {distances[nearest]:.2f} 米，超过 {self.max_goal_snap_m:.2f} 米范围。")
         return self.nodes[ids[nearest]].copy()
 
     def _nearest(self, xyz):

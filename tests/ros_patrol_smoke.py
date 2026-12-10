@@ -262,6 +262,21 @@ def main():
             children.append((name, process, stream))
             logs.append(path)
 
+        def stop_child(name):
+            matches = [item for item in children if item[0] == name]
+            assert len(matches) == 1, 'Expected exactly one child named '+name
+            item = matches[0]
+            _, process, stream = item
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGINT)
+            try:
+                process.wait(timeout=5.)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=3.)
+            stream.close()
+            children.remove(item)
+
         def until(predicate, seconds, description):
             end = time.monotonic()+seconds
             while time.monotonic() < end:
@@ -277,7 +292,7 @@ def main():
 
         try:
             child([sys.executable, '-m', 'louti_bringup.patrol_localization', '--map', str(saved),
-                   '--config', str(config)], 'localizer')
+                   '--config', str(config), '--initial-pose-mode', 'manual'], 'localizer')
             child([sys.executable, str(ROOT/'visualization/patrol_display.py'), '--map', str(saved)], 'display')
             child([sys.executable, '-m', 'louti_bringup.patrol_mission', '--ros-args',
                    '-p', 'map_dir:='+str(saved), '-p', 'config_file:='+str(config),
@@ -364,9 +379,43 @@ def main():
             probe.inputs_enabled = False
             until(lambda: not probe.received.get('localization_status', {}).get('valid', True),
                   4., 'Localization stayed valid after sensor silence')
+
+            # Restart only the localizer. The stored fixture start is the same
+            # physical pose as the live body, expressed in a different full 3-D
+            # world frame. No new UI seed, goal, start or resume is published.
+            stop_child('localizer')
+            seed_count, goal_count = len(probe.seeds), len(probe.goals)
+            saved_start = archive.metadata['start_body_pose']
+            np.testing.assert_allclose(saved_start['position'], [0., 0., .4])
+            np.testing.assert_allclose(saved_start['orientation'], [0., 0., 0., 1.])
+            probe.received.pop('localization_status', None)
+            probe.alignment = None
+            probe.inputs_enabled = True
+            child([sys.executable, '-m', 'louti_bringup.patrol_localization', '--map', str(saved),
+                   '--config', str(config), '--initial-pose-mode', 'saved-start'], 'localizer_saved_start')
+            until(lambda: probe.received.get('localization_status', {}).get('initial_pose_mode') == 'saved-start'
+                  and probe.received['localization_status'].get('initial_pose_source') == 'saved_start'
+                  and probe.received['localization_status'].get('valid')
+                  and probe.alignment is not None, 25.,
+                  'Saved-start localization never became valid without a new operator seed')
+            automatic = probe.received['localization_status']
+            assert automatic.get('seed_status') == 'accepted', automatic
+            assert automatic.get('seed_received_count') == 1, automatic
+            assert automatic.get('seed_accepted_count') == 1, automatic
+            assert automatic.get('confirmations', 0) >= 3, \
+                'Saved-start initialization must still pass the normal repeated map matching'
+            assert np.linalg.norm(probe.alignment[:3, 3]-probe.map_world[:3, 3]) < .06
+            assert np.linalg.norm(probe.alignment[:3, :3]-probe.map_world[:3, :3]) < .06
+            assert len(probe.seeds) == seed_count, 'Saved-start startup must not need a new external seed'
+            assert len(probe.goals) == goal_count == 1, 'Saved-start startup must not add or replay goals'
+            assert not probe.nonzero and not any(probe.arm_requests)
+            probe.inputs_enabled = False
+            until(lambda: not probe.received.get('localization_status', {}).get('valid', True),
+                  4., 'Saved-start mode ignored sensor silence')
             print('PASS: HTTP-calibrated browser clock (+120 s) -> real ROS floor selection -> '
                   'seeded 3-D localization -> acknowledged, visibly numbered upstairs goal; '
                   'uncalibrated/stale/replayed/old-floor clicks and sensor silence rejected; '
+                  'saved-start localizer restart passed map matching without a new operator seed; '
                   'no arm request or nonzero velocity.')
         except Exception:
             for path in logs:

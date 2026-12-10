@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -12,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src/louti_bringup'))
 from louti_bringup.patrol_map import (PatrolMap, build_graph, detect_floors, discover_clouds,
-    load_calibration, load_cloud_archive, load_trajectory, read_pcd, write_map)
+    load_calibration, load_cloud_archive, load_trajectory, read_pcd, repair_floor_levels, write_map)
 
 
 def write_pcd(path, points, encoding='binary', extra=False):
@@ -146,6 +147,63 @@ class PatrolMapTests(unittest.TestCase):
             map_.snap_goal('floor_1', 100., 100.)
         with self.assertRaisesRegex(ValueError, 'connected'):
             map_.plan([0, 0, .4], [[0, .4, 3.4]])
+
+    def test_rejected_click_reports_selected_floor_and_nearest_supported_location(self):
+        map_ = self.make_stacked_map()
+        with self.assertRaisesRegex(ValueError, 'outside') as caught:
+            map_.snap_goal('floor_2', 100., 200.)
+        self.assertIn('二楼', str(caught.exception))
+        self.assertIn('最近可选位置', str(caught.exception))
+        self.assertIn('(100.00, 200.00)', str(caught.exception))
+
+    def test_new_map_half_metre_click_tolerance_still_snaps_to_same_floor_valid_node(self):
+        old = self.make_stacked_map()
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            old.snap_goal('floor_1', 0., -.45)
+        path = old.directory / 'metadata.json'
+        metadata = json.loads(path.read_text())
+        metadata['max_goal_snap_m'] = .50
+        path.write_text(json.dumps(metadata))
+        updated = PatrolMap(old.directory)
+        goal = updated.snap_goal('floor_1', 0., -.45)
+        np.testing.assert_equal(goal, [0., 0., .4])
+        self.assertTrue(any(np.array_equal(goal, p) for p in updated.nodes[updated.node_floor == 0]))
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            updated.snap_goal('floor_1', 0., -.51)
+        metadata['max_goal_snap_m'] = .501
+        path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, 'snap limit'):
+            PatrolMap(old.directory)
+
+    def lower_tread_decoy(self, include_upper=True):
+        lower = np.array([[x,y,-.593,1.] for x in np.arange(-2,2,.08) for y in np.arange(-1,1,.08)])
+        upper = np.array([[x,y,3.20,1.] for x in np.arange(5,9,.08) for y in np.arange(-1,1,.08)])
+        # Dense lower tread is in the SAME XY neighbourhood, so merely cropping
+        # around upper-floor poses cannot fix the original global-mode error.
+        decoy = np.array([[x,y,2.933,1.] for x in np.arange(5,9,.025) for y in np.arange(-1,1,.025)])
+        cloud = np.vstack([lower, decoy, upper] if include_upper else [lower, decoy])
+        trace = np.vstack([[[x,0,-.299] for x in np.linspace(-1,1,40)],
+                           [[x,0,3.460] for x in np.linspace(6,8,40)]])
+        first = {'id':'floor_1','label':'一楼','z':-.593,'body_z':-.299,'body_height':.294}
+        second = {'id':'floor_2','label':'二楼','z':2.933,'body_z':3.460,'body_height':.527}
+        return SimpleNamespace(cloud=cloud, trajectory=trace, floors=[first, second], node_floor=np.zeros(30, int))
+
+    def test_repair_rejects_dense_nearby_lower_tread_and_preserves_first_floor_exactly(self):
+        saved = self.lower_tread_decoy()
+        before = json.dumps(saved.floors, sort_keys=True)
+        repaired = repair_floor_levels(saved)
+        self.assertEqual(repaired[0], saved.floors[0])
+        self.assertAlmostEqual(repaired[1]['z'], 3.20)
+        self.assertAlmostEqual(repaired[1]['body_height'], .26)
+        self.assertGreater(repaired[1]['ground_selection']['validated_floor_cells'], 20)
+        self.assertEqual(json.dumps(saved.floors, sort_keys=True), before)
+        detected = detect_floors(saved.cloud, saved.trajectory)
+        self.assertAlmostEqual(detected[1]['z'], 3.20)
+
+    def test_repair_refuses_to_invent_support_when_only_lower_tread_was_measured(self):
+        saved = self.lower_tread_decoy(include_upper=False)
+        with self.assertRaisesRegex(ValueError, '没有'):
+            repair_floor_levels(saved)
 
     def test_changed_archive_cannot_reuse_map_identity(self):
         map_ = self.make_stacked_map()

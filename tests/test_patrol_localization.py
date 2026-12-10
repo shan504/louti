@@ -13,7 +13,7 @@ from louti_bringup.patrol_localization import (
     AlignmentTracker, ICPMatcher, Match, apply_transform, cloud_header,
     seed_alignment, transform_difference,
     validate_calibration,
-    SeedReceipt, operator_feedback,
+    SeedReceipt, SavedStartSeeder, operator_feedback,
 )
 
 
@@ -203,6 +203,111 @@ class PatrolLocalizationTests(unittest.TestCase):
             self.assertIn('过期', status['reason'])
             self.assertNotIn('定位已就绪', status['reason'])
             self.assertIn('map_registration', status['waiting_for'])
+
+    def saved_start_fixture(self, **kwargs):
+        angle = .35
+        metadata = {'start_body_pose': {'position':[4., -2., -.299],
+                    'orientation':[0.,0.,np.sin(angle/2),np.cos(angle/2)]}}
+        floors = [{'id':'floor_1','z':-.593,'body_z':-.299},
+                  {'id':'floor_2','z':2.933,'body_z':3.460}]
+        return SavedStartSeeder(metadata, floors, .4, **kwargs)
+
+    def test_saved_start_is_opt_in_and_waits_for_fresh_calibrated_live_pose(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a')
+        body = transform([.1, .2, -.15], [0.,0.,0.,1.])
+        manual = self.saved_start_fixture(calibration_verified=True)
+        self.assertIsNone(manual.maybe_seed(tracker, receipt, 1., world_body=body,
+                                          live_valid=True, odom_age=.05))
+        self.assertIsNone(tracker.seed)
+        auto = self.saved_start_fixture(mode='saved-start', calibration_verified=True)
+        for pose, live, age in ((None, True, .05), (body, False, .05),
+                                (body, True, .8), (body, True, -.2)):
+            self.assertIsNone(auto.maybe_seed(tracker, receipt, 1., world_body=pose,
+                                              live_valid=live, odom_age=age))
+        self.assertEqual(receipt.received_count, 0)
+        self.assertEqual(auto.attempted_sessions, set())
+        self.assertEqual(auto.maybe_seed(tracker, receipt, 2., world_body=body,
+                                        live_valid=True, odom_age=.05), 'floor_1')
+        start = auto.metadata['start_body_pose']
+        np.testing.assert_allclose(tracker.seed @ body, transform(start['position'], start['orientation']), atol=1e-12)
+        self.assertEqual(receipt.accepted_count, 1)
+        self.assertFalse(tracker.valid)
+        self.assertIsNone(tracker.matrix)
+
+    def test_saved_start_attempt_is_once_per_session_and_does_not_hide_failed_matching(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a')
+        auto = self.saved_start_fixture(mode='saved-start', calibration_verified=True)
+        body = transform([.1, .2, -.15], [0.,0.,0.,1.])
+        auto.maybe_seed(tracker, receipt, 1., world_body=body, live_valid=True, odom_age=.05)
+        original, generation = tracker.seed.copy(), tracker.generation
+        bad = Match(False, original, 'Insufficient scan/map overlap')
+        tracker.accept(bad, 1.5, body[:3,3])
+        for now in (2., 3., 4.):
+            self.assertIsNone(auto.maybe_seed(tracker, receipt, now, world_body=body,
+                                              live_valid=True, odom_age=.05))
+        self.assertFalse(tracker.valid)
+        self.assertEqual(tracker.reason, bad.reason)
+        self.assertEqual(tracker.generation, generation)
+        self.assertEqual(receipt.received_count, 1)
+        tracker.set_session('live-b')
+        self.assertEqual(auto.maybe_seed(tracker, receipt, 5., world_body=body,
+                                        live_valid=True, odom_age=.05), 'floor_1')
+        self.assertEqual(receipt.received_count, 2)
+        self.assertFalse(tracker.valid)
+
+    def test_saved_start_cannot_replace_missing_start_or_unverified_calibration_with_origin(self):
+        body = transform([.1, .2, -.15], [0.,0.,0.,1.])
+        for auto in (self.saved_start_fixture(mode='saved-start'),
+                     SavedStartSeeder({}, [{'id':'floor_1','z':-.593,'body_z':-.299}], .4,
+                                      mode='saved-start', calibration_verified=True)):
+            tracker, receipt = AlignmentTracker(), SeedReceipt()
+            tracker.set_session('live-a')
+            self.assertIsNone(auto.maybe_seed(tracker, receipt, 1., world_body=body,
+                                              live_valid=True, odom_age=.05))
+            self.assertIsNone(tracker.seed)
+            self.assertFalse(tracker.valid)
+            self.assertEqual(receipt.status, 'rejected')
+
+    def test_manual_override_and_mission_lock_prevent_automatic_reinitialization(self):
+        body = transform([.1, .2, -.15], [0.,0.,0.,1.])
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a')
+        auto = self.saved_start_fixture(mode='saved-start', calibration_verified=True)
+        tracker.locked = True
+        self.assertIsNone(auto.maybe_seed(tracker, receipt, 1., world_body=body,
+                                          live_valid=True, odom_age=.05))
+        tracker.locked = False
+        auto.manual_override('live-a')
+        self.assertIsNone(auto.maybe_seed(tracker, receipt, 2., world_body=body,
+                                          live_valid=True, odom_age=.05))
+        self.assertEqual(receipt.received_count, 0)
+        self.assertIsNone(tracker.seed)
+
+    def test_saved_start_wait_status_does_not_ask_for_clicking_initial_pose(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a')
+        status = operator_feedback(tracker, receipt, 1., valid=False, body_present=False,
+            live_valid=False, cloud_age=.1, odom_age=100., registration_running=False,
+            initial_pose_mode='saved-start', initial_pose_source='saved_start')
+        self.assertEqual(status['phase'], 'waiting_lio')
+        self.assertEqual(status['initial_pose_mode'], 'saved-start')
+        self.assertEqual(status['initial_pose_source'], 'saved_start')
+        self.assertIn('自动使用保存起点', status['reason'])
+        self.assertIn('无需点击', status['reason'])
+
+    def test_saved_start_candidate_does_not_accept_incompatible_live_scene(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a')
+        auto = self.saved_start_fixture(mode='saved-start', calibration_verified=True)
+        body = transform([.1, .2, -.15], [0.,0.,0.,1.])
+        auto.maybe_seed(tracker, receipt, 1., world_body=body, live_valid=True, odom_age=.05)
+        result = ICPMatcher(room()).align(room()+[7., 0., 0.], tracker.seed, body, deadline_sec=3.)
+        self.assertFalse(result.accepted)
+        self.assertFalse(tracker.accept(result, 2., body[:3,3]))
+        self.assertIsNone(tracker.matrix)
+        self.assertFalse(tracker.current(2., cloud_age=.1, odom_age=.05, live_valid=True))
 
 
 if __name__ == '__main__':

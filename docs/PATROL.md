@@ -38,8 +38,8 @@ bash scripts/patrol.sh start indoor_stairs
 
 1. Foxglove 连接 `ws://192.168.1.230:8766`，导入 `visualization/foxglove_patrol.json`。这是原 Go2 布局的室内副本；旧农场面板文件不修改。
 2. 在运行 Foxglove 的**同一台电脑**打开 `http://192.168.1.230:8767`，等页面显示点击时钟校准成功。Foxglove 点击使用电脑时间；此步骤只校准点击消息，不改变机器狗系统、雷达或里程计时间。巡检容器重启后重新打开一次。
-3. 选择机器狗**当前**所在楼层。在右侧窗口选择发布工具的 **2D pose estimate**，点机器狗当前位置、拖动指明朝向。此操作提供地图定位初值，不会移动机器狗。等待顶部状态显示地图定位就绪；如果初值被拒绝，顶部反馈显示原因。定位失效时隐藏全楼视图中的机器人模型，避免误读旧变换。
-4. 切换为 **2D pose**，选择目标楼层，点击目标并拖动朝向。右侧显示被选楼层的实测可通行区域，目标自动取得该层的机身高度；左侧显示全楼目标和准备好的路线。
+3. 每次把机器狗放在保存地图的**原始起点、保持原朝向**并静止。启动入口自动使用保存的起点位姿进行地图匹配，不再要求手动初始点位；仍须等连续扫描匹配通过。位置改变时，可选用右图 **2D pose estimate** 手动校正。定位失效时隐藏全楼视图中的机器人模型，避免误读旧变换。
+4. 在右图激活 **2D pose**，选择目标楼层，在**绿色可选地面**点击目标并拖动朝向。灰色点云只提供环境参照，不等于可通行区域。目标自动取得该层的机身高度；左侧显示全楼目标和准备好的路线。
 5. 按顺序添加多点，然后明确点击“开始巡检”。暂停后需明确点击继续；定位恢复、重启、加载队列都不会自动恢复运动。
 
 可用“保存队列/加载队列”复用默认 `patrol` 队列；队列按地图 ID 分目录保存在 `runtime/patrol/queues/`。不同地图之间不复用坐标；已完成索引也被保存，加载后仍需确认定位并明确继续。点位目标受实测支持、净空和连通性限制，不能点击未知区域或把墙后目标吸附成跨墙路线。
@@ -53,7 +53,28 @@ export PATH="$HOME/go2_indoor_louti/runtime/bin:$PATH"
 bash scripts/patrol.sh start indoor_stairs
 ```
 
-无需再次 `deps`、`prepare` 或重新建图。每次重新启动后，在当前所在楼层设置初始位姿，匹配通过后加载队列并开始/继续。
+无需再次 `deps`、`prepare` 或重新建图。每次重新启动后，机器狗位于原始起点并保持原朝向时会自动匹配；匹配通过后加载队列并开始/继续。
+
+## 已有地图的二楼地面修复
+
+现场旧地图一楼有 1118 个可选格，二楼只有 13 个；二楼地面被选为 Z=2.933，而实际点云另有约 Z=3.20 的候选平面。修复使用已缓存的点云、原始机身轨迹，以及一楼实测的机身离地高度重新评估上层平面，保留一楼参数和原足迹/障碍检查。只有得到更多实测支撑格、原目标在新图中仍有效时才保存新的地图。不会把所有彩色点云当成自由地面。
+
+```bash
+(
+set -e
+cd ~/go2_indoor_louti
+sudo -v
+export PATH="$HOME/go2_indoor_louti/runtime/bin:$PATH"
+git -c http.proxy=http://127.0.0.1:17890 pull --ff-only
+bash scripts/patrol.sh shutdown
+bash scripts/patrol.sh repair indoor_stairs indoor_stairs_fixed
+bash scripts/patrol.sh start indoor_stairs_fixed
+docker exec louti-patrol bash /project-code/docker/elevator-entrypoint.sh \
+  ros2 topic pub --once /louti/patrol/action std_msgs/msg/String "{data: 'load:recovered'}"
+)
+```
+
+旧地图和旧队列保留；新地图在 `runtime/patrol/maps/indoor_stairs_fixed`，通过逐点验证的原目标保存为新图的 `recovered` 队列。修复只处理缓存数据，不重新采图或编译。新图的点选吸附范围为 0.50 米，最终落点仍必须是同层已有支撑格。导入更新后的面板并打开点击时钟校准页；以后启动使用 `bash scripts/patrol.sh start indoor_stairs_fixed`。
 
 已有地图和巡检镜像，仅更新 Python/面板时：
 
