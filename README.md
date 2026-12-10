@@ -33,7 +33,7 @@ bash scripts/setup.sh
 
 已构建旧镜像且启动时出现 `imu stamp is in the future after fixed alignment` 或 `imu stamp is stale in ROS time`：更新仓库后可用 `docker build --network none -t louti:humble -f docker/Dockerfile.clock-fix .` 更新时钟模块。该补丁沿用本机现有室内镜像，不重新编译 C++，构建时会运行时钟回归测试；成功后用 `scripts/louti stop`、`scripts/louti start` 重建室内容器。启动阶段先丢弃驱动积压的旧包，等两路数据连续新鲜 1 秒后再输出；正常日志为 `Sensor startup settled`。源时间戳保持不变，10 秒不能就绪或运行后数据异常仍会锁定故障。时钟修复会开启新的建图会话，旧会话路线不能复用。
 
-若原始 IMU 接收约 200 Hz、转发后却只有约 8 Hz，且里程计延迟约 0.4 秒，使用完整现场修复：`docker build --network none --build-arg BUILD_JOBS=2 -t louti:humble -f docker/Dockerfile.fastlio-fix .`。它将传感器改为原始 CDR 字节透传，避免 Python 逐点转换阻塞 IMU；同时修复 FAST-LIO 缺 IMU 时复用旧点云、传播历史未初始化的问题。构建先验证真实 ROS 序列化与消息转发，再仅重新编译 FAST-LIO。成功后重启室内建图，并在静止状态运行 `docker exec -i louti-indoor /usr/local/bin/louti-entrypoint python3 - < scripts/diagnose_lio.py` 检查两路 IMU、里程计年龄和位姿变化。实际恢复情况以新实测为准。
+若原始 IMU 接收约 200 Hz、转发后却只有约 8 Hz，且里程计延迟约 0.4 秒，优先使用不编译 C++ 的 Python 更新：`docker build --network none -t louti:humble -f docker/Dockerfile.clock-fix .`。它将传感器改为原始 CDR 字节透传，避免 Python 逐点转换阻塞 IMU，并给初始里程计最多 15 秒的稳定窗口；源龄限制仍为 0.3 秒。`Dockerfile.fastlio-fix` 是另行选择的 FAST-LIO C++ 防护更新，日常 Python/显示调整不需要执行。成功后重启室内建图，并在静止状态运行 `docker exec -i louti-indoor /usr/local/bin/louti-entrypoint python3 - < scripts/diagnose_lio.py` 检查两路 IMU、里程计年龄和位姿变化。实际恢复情况以新实测为准。
 
 然后只读复制现有硬件配置。`--livox-config` 必须替换成**当前实机驱动实际使用的 MID360S JSON 文件路径**，不能用本仓库示例 IP；网卡也使用实际连 Go2 的网卡。
 
@@ -71,7 +71,7 @@ ros2 topic echo /louti/gate_status --once
 
 `localization_status` 应为 `ready`；gate 尚无路线时不能启用属于正常情况。确认三维点云和机身方向、上楼时高度变化正确。传感器时钟故障需排除原因后重启建图并重新录路线。
 
-需要 Foxglove 时执行 `bash scripts/foxglove.sh`，再用 `bash scripts/foxglove.sh logs` 查看桥接启动日志。首次会在已有室内镜像上安装官方 `ros-humble-foxglove-bridge`，生成独立 `louti:foxglove` 镜像；下载使用当前 shell 的代理变量，不重新编译 C++ 或重启建图。更新已有显示用 `bash scripts/foxglove.sh restart`，只替换室内可视化容器。Foxglove 选择 **Foxglove WebSocket**，连接 `ws://机器狗无线IP:8766`，在新室内布局中导入 [`visualization/foxglove.json`](visualization/foxglove.json)。该布局固定 `louti_world` 视角，显示 Go2 固定站姿模型和最近 3 秒、最多 20 万点的稠密实测点云；保留真实安装外参和完整三维姿态，模型不代表实时关节状态。红色模型与状态文字表示定位尚不可用。它是有界显示窗口，不是保存的完整地图。桥接只提供室内话题查看和连接图，不提供运动指令或服务调用。停止可视化用 `bash scripts/foxglove.sh stop`，建图继续运行。
+需要 Foxglove 时执行 `bash scripts/foxglove.sh`，再用 `bash scripts/foxglove.sh logs` 查看桥接启动日志。首次会在已有室内镜像上安装官方 `ros-humble-foxglove-bridge`，生成独立 `louti:foxglove` 镜像；下载使用当前 shell 的代理变量，不重新编译 C++ 或重启建图。更新已有显示用 `bash scripts/foxglove.sh restart`，只替换室内可视化容器。Foxglove 选择 **Foxglove WebSocket**，连接 `ws://机器狗无线IP:8766`，继续使用现有 Go2 面板，保留导航区域；3D 的坐标系设为 `louti_world`、关闭跟随，点云选 `/louti/visualization/dense_cloud`，模型选 `/louti/visualization/go2_model`，状态选 `/louti/localization_status`。无需导入新布局；另附的 [`visualization/foxglove.json`](visualization/foxglove.json) 仅供独立诊断选用。显示 Go2 固定站姿模型和最近 3 秒、最多 10 万点的稠密实测点云；保留真实安装外参和完整三维姿态，模型不代表实时关节状态。红色模型与状态文字表示定位尚不可用。它是有界显示窗口，不是保存的完整地图。桥接只提供室内话题查看和连接图，不提供运动指令或服务调用。停止可视化用 `bash scripts/foxglove.sh stop`，建图继续运行。
 
 **2. 遥控示教并记录路线。**
 
@@ -125,3 +125,5 @@ bash -n scripts/louti scripts/setup.sh scripts/doctor.sh docker/entrypoint.sh
 ```
 
 [GitHub Actions](https://github.com/shan504/louti/actions) 另执行完整 Humble 镜像构建和隔离 ROS 控制器/规划器测试。测试不启动真实运动桥接。所有室内地图、路线和日志写入 `runtime/`；真实硬件配置只写入 `config/local/`。
+
+显示进程以较低 CPU 优先级运行，点云只取最新输入并限为 5 Hz 解码、1 Hz 输出；机器人网格只在状态变化或订阅刷新时发送，平时仅更新小型位姿 TF。初始化必须连续至少 20 条、持续 1 秒新鲜里程计后才报告 ready；运行后的故障保护保持有效。

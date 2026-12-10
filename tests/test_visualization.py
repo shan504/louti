@@ -1,4 +1,6 @@
 """Display-only bounds/decoding checks; these do not validate physical LIO."""
+import ast
+import copy
 import json
 from pathlib import Path
 import sys
@@ -9,6 +11,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'visualization'))
 from display_core import RollingCloud, decode_cloud, read_mesh
+
+
+def display_method(name, namespace):
+    """Execute the real callback without requiring ROS in this pure test job."""
+    source = ast.parse((ROOT / 'visualization/indoor_display.py').read_text())
+    cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'IndoorDisplay')
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    exec(compile(ast.Module(body=[method], type_ignores=[]), '<display-callback>', 'exec'), namespace)
+    return namespace[name]
 
 
 class VisualizationTests(unittest.TestCase):
@@ -73,6 +84,43 @@ class VisualizationTests(unittest.TestCase):
         self.assertFalse(view['topics']['/louti/lio/cloud_registered']['visible'])
         self.assertEqual(layout['configById']['RawMessages!clock']['topicPath'],
                          '/louti/sensor_clock_valid')
+
+    def test_latest_raw_cloud_is_decoded_only_by_processing_timer(self):
+        decoded = []
+        msg = SimpleNamespace(header=SimpleNamespace(frame_id='louti_world',
+                              stamp=SimpleNamespace(sec=1, nanosec=0)))
+        namespace = {'time': SimpleNamespace(monotonic=lambda: 1.), 'copy': copy,
+                     'PointCloud2': object, 'WORLD': 'louti_world',
+                     'deserialize_message': lambda raw, _: decoded.append(raw) or msg,
+                     'decode_cloud': lambda _: self.points}
+        receive = display_method('cloud', namespace)
+        process = display_method('process_cloud', namespace)
+        node = SimpleNamespace(pending_cloud=None, cloud_stamp=None,
+                               clouds=RollingCloud(max_points=100000))
+        receive(node, b'old')
+        receive(node, b'new')
+        self.assertEqual(decoded, [])
+        process(node)
+        process(node)
+        self.assertEqual(decoded, [b'new'])
+        np.testing.assert_equal(node.clouds.snapshot(1), self.points)
+
+    def test_mesh_changes_immediately_but_is_not_resent_each_pose_tick(self):
+        sent, subscribers = [], [1]
+        node = SimpleNamespace(last_mesh_state=None, last_mesh_publish=0., model_subscribers=0,
+            models={False: b'red-mesh', True: b'normal-mesh'},
+            model_pub=SimpleNamespace(get_subscription_count=lambda: subscribers[0], publish=sent.append))
+        refresh = display_method('refresh_mesh', {})
+        for now in np.arange(0., 29., .5):
+            refresh(node, False, float(now))
+        self.assertEqual(sent, [b'red-mesh'])
+        refresh(node, True, 29.)
+        self.assertEqual(sent[-1], b'normal-mesh')
+        subscribers[0] = 2
+        refresh(node, True, 29.5)
+        self.assertEqual(len(sent), 3)
+        refresh(node, True, 59.5)
+        self.assertEqual(len(sent), 4)
 
 
 if __name__ == '__main__':

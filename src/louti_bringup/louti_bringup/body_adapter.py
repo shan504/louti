@@ -11,6 +11,7 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool, String
 from .geometry import load_mount, imu_from_lidar, transform, body_pose, matrix_quaternion
+from .body_settling import BodySettling
 
 
 class BodyAdapter(Node):
@@ -22,6 +23,10 @@ class BodyAdapter(Node):
         self.il = imu_from_lidar(param('imu_from_lidar_translation', [0.,0.,0.]),
                                  param('imu_from_lidar_rotation', [1.,0.,0.,0.,1.,0.,0.,0.,1.]))
         self.timeout = param('odom_timeout_sec', .3)
+        self.settling = BodySettling(max_age=self.timeout,
+            settle_seconds=param('startup_settle_sec', 1.0),
+            min_samples=param('startup_min_samples', 20),
+            startup_timeout=param('startup_timeout_sec', 15.0))
         self.last_stamp = None
         self.last_pose = None
         self.last_rx = 0.
@@ -42,6 +47,7 @@ class BodyAdapter(Node):
         self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud, qos_profile_sensor_data)
         self.create_subscription(Bool, '/louti/sensor_clock_valid', self.clock, 10)
         self.create_timer(.1, self.health)
+        self.get_logger().info('BODY_STARTUP_SETTLING enabled: wait for consecutive fresh LIO; source age limit unchanged')
 
     def fail(self, reason):
         if self.fault is None:
@@ -57,16 +63,26 @@ class BodyAdapter(Node):
             return
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         now = self.get_clock().now().nanoseconds * 1e-9
+        receipt = time.monotonic()
         if msg.header.frame_id != 'louti_world' or msg.child_frame_id != 'louti_imu':
             return self.fail('Unexpected FAST-LIO coordinate frames')
-        if not -.1 <= now-stamp <= self.timeout:
-            return self.fail('FAST-LIO odometry clock is stale or in the future')
-        if self.last_stamp is not None and stamp <= self.last_stamp:
-            return self.fail('FAST-LIO timestamp reset or out-of-order sample')
+        if not 0 <= msg.header.stamp.nanosec < 1_000_000_000 or stamp <= 0:
+            return self.fail('Invalid FAST-LIO timestamp')
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         try:
             wi = transform([p.x,p.y,p.z], [q.x,q.y,q.z,q.w])
             wb = body_pose(wi, self.mount, self.il)
+            previous_generation = self.settling.generation
+            was_ready = self.settling.ready
+            accepted = self.settling.observe(stamp, now, receipt,
+                self.clock_valid and 0 <= receipt-self.clock_rx < .5)
+            if self.settling.generation != previous_generation:
+                self.last_stamp = self.last_pose = None
+                self.good = 0
+            if self.settling.fault:
+                return self.fail(self.settling.fault)
+            if not accepted:
+                return
             if self.last_pose is not None:
                 dt = stamp-self.last_stamp
                 if np.linalg.norm(wb[:3,3]-self.last_pose[:3,3]) > .10+2.*dt:
@@ -77,6 +93,12 @@ class BodyAdapter(Node):
                     return self.fail('LIO orientation discontinuity')
         except (ValueError, TypeError, np.linalg.LinAlgError) as exc:
             return self.fail(str(exc))
+        self.good = self.settling.good
+        if not self.settling.ready:
+            self.last_stamp, self.last_pose, self.last_rx = stamp, wb, receipt
+            return
+        if not was_ready:
+            self.get_logger().info('Body odometry settled; localization source timestamps remain unchanged')
         out = Odometry()
         out.header = copy.deepcopy(msg.header)
         out.header.frame_id = 'louti_world'
@@ -98,8 +120,7 @@ class BodyAdapter(Node):
         quat = matrix_quaternion(wl[:3,:3])
         sensor.pose.pose.orientation.x, sensor.pose.pose.orientation.y, sensor.pose.pose.orientation.z, sensor.pose.pose.orientation.w = map(float, quat)
         self.sensor_pub.publish(sensor)
-        self.last_stamp, self.last_pose, self.last_rx = stamp, wb, time.monotonic()
-        self.good += 1
+        self.last_stamp, self.last_pose, self.last_rx = stamp, wb, receipt
 
     def cloud(self, msg):
         if self.fault or msg.header.frame_id != 'louti_world' or msg.width*msg.height == 0:
@@ -111,9 +132,17 @@ class BodyAdapter(Node):
 
     def health(self):
         now = time.monotonic()
-        valid = not self.fault and self.good >= 20 and now-self.last_rx < self.timeout and self.clock_valid and now-self.clock_rx < .5
+        generation = self.settling.generation
+        valid = self.settling.healthy(self.get_clock().now().nanoseconds * 1e-9, now,
+            self.clock_valid and 0 <= now-self.clock_rx < .5)
+        if self.settling.generation != generation:
+            self.last_stamp = self.last_pose = None
+            self.good = 0
+        if self.settling.fault:
+            self.fail(self.settling.fault)
+        valid = valid and not self.fault
         self.valid_pub.publish(Bool(data=bool(valid)))
-        self.status_pub.publish(String(data=self.fault or ('ready' if valid else 'waiting for stable LIO and synchronized sensors')))
+        self.status_pub.publish(String(data=self.fault or ('ready' if valid else self.settling.reason)))
 
 
 def main(args=None):

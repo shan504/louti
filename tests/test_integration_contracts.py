@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src/louti_bringup'))
+from louti_bringup.body_settling import BodySettling
 
 
 def xyz():
@@ -72,11 +74,15 @@ class LioBodyBoundaryTests(unittest.TestCase):
         self.adapter.last_rx = 0.
         self.adapter.fault = None
         self.adapter.good = 0
+        self.adapter.settling = BodySettling()
+        self.adapter.settling.ready = True  # Existing frame/geometry checks exercise live behavior.
+        self.adapter.clock_valid = True
+        self.adapter.clock_rx = time.monotonic()
         self.adapter.body_pub = Publisher()
         self.adapter.sensor_pub = Publisher()
         self.adapter.cloud_pub = Publisher()
         self.errors = []
-        self.adapter.get_logger = lambda: SimpleNamespace(error=self.errors.append)
+        self.adapter.get_logger = lambda: SimpleNamespace(error=self.errors.append, info=lambda _: None)
         self.adapter.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100_000_000_000))
 
     def test_patched_lio_pose_reaches_planner_with_mount_applied_once(self):
@@ -117,6 +123,67 @@ class LioBodyBoundaryTests(unittest.TestCase):
         self.assertIsNotNone(self.adapter.fault)
         self.adapter.odom(Odometry())
         self.assertEqual(self.adapter.body_pub.messages, [])
+
+    def test_startup_stale_pose_is_dropped_without_publishing_or_fault(self):
+        self.adapter.settling = BodySettling()
+        message = Odometry()
+        message.header.stamp.sec = 99
+        self.adapter.odom(message)
+        self.assertIsNone(self.adapter.fault)
+        self.assertEqual(self.adapter.body_pub.messages, [])
+        self.adapter.odom(Odometry())
+        self.assertIsNone(self.adapter.fault)
+        self.assertEqual(self.adapter.good, 1)
+        self.assertEqual(self.adapter.body_pub.messages, [])
+
+    def test_invalid_pose_remains_fault_during_startup(self):
+        self.adapter.settling = BodySettling()
+        message = Odometry()
+        message.pose.pose.orientation.w = float('nan')
+        self.adapter.odom(message)
+        self.assertIsNotNone(self.adapter.fault)
+
+    def test_real_discontinuity_remains_fault_during_startup(self):
+        self.adapter.settling = BodySettling()
+        self.adapter.odom(Odometry())
+        message = Odometry()
+        message.header.stamp.nanosec = 100_000_000
+        message.pose.pose.position.x = 1.
+        self.adapter.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100_100_000_000))
+        self.adapter.odom(message)
+        self.assertEqual(self.adapter.fault, 'LIO position discontinuity')
+        self.assertEqual(self.adapter.body_pub.messages, [])
+
+    def test_startup_stale_gap_clears_pose_baseline_for_new_window(self):
+        self.adapter.settling = BodySettling()
+        for ros, source, x in ((100., 99.8, 0.), (100.4, 99.9, 100.), (100.45, 100.35, 2.)):
+            self.adapter.get_clock = lambda ros=ros: SimpleNamespace(
+                now=lambda: SimpleNamespace(nanoseconds=round(ros * 1e9)))
+            self.adapter.clock_rx = ros
+            message = Odometry()
+            message.header.stamp.sec, message.header.stamp.nanosec = divmod(round(source * 1e9), 10**9)
+            message.pose.pose.position.x = x
+            with patch('time.monotonic', return_value=ros):
+                self.adapter.odom(message)
+            self.assertIsNone(self.adapter.fault, self.errors)
+        self.assertEqual(self.adapter.good, 1)
+        self.assertEqual(self.adapter.body_pub.messages, [])
+
+    def test_fresh_startup_publishes_only_after_full_settling(self):
+        self.adapter.settling = BodySettling()
+        for i in range(21):
+            dt = i * .05
+            self.adapter.get_clock = lambda dt=dt: SimpleNamespace(
+                now=lambda: SimpleNamespace(nanoseconds=round((100. + dt) * 1e9)))
+            self.adapter.clock_rx = 100. + dt
+            message = Odometry()
+            stamp_ns = round((100. + dt - .1) * 1e9)
+            message.header.stamp.sec, message.header.stamp.nanosec = divmod(stamp_ns, 10**9)
+            with patch('time.monotonic', return_value=100. + dt):
+                self.adapter.odom(message)
+            self.assertIsNone(self.adapter.fault, self.errors)
+            self.assertEqual(len(self.adapter.body_pub.messages), 1 if i == 20 else 0)
+        self.assertEqual(self.adapter.body_pub.messages[0].header.stamp, message.header.stamp)
 
 
 if __name__ == '__main__':

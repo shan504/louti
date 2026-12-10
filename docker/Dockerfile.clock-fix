@@ -1,19 +1,24 @@
-# Apply only the Python clock fix to an already-built indoor image.
+# Apply Python runtime fixes to an already-built indoor image; no C++ build.
 # The existing local image provides all ROS/C++ dependencies; no downloads.
 ARG LOUTI_BASE_IMAGE=louti:humble
 FROM ${LOUTI_BASE_IMAGE}
 
-COPY src/louti_bringup/louti_bringup/sensor_clock.py /opt/louti/src/louti_bringup/louti_bringup/sensor_clock.py
+COPY src/louti_bringup/louti_bringup/ /opt/louti/src/louti_bringup/louti_bringup/
 COPY tests/test_sensor_clock.py /opt/louti/tests/test_sensor_clock.py
 COPY tests/ros_sensor_clock_serialization.py /opt/louti/tests/ros_sensor_clock_serialization.py
+COPY tests/test_body_settling.py tests/test_integration_contracts.py /opt/louti/tests/
 
 # Update the actual installed module as well as its source. Colcon may install
 # a copy or a symlink, so discover the path rather than assuming Python 3.10.
 RUN /usr/local/bin/louti-entrypoint python3 -c \
-    "from pathlib import Path; import shutil; import louti_bringup.sensor_clock as clock; src=Path('/opt/louti/src/louti_bringup/louti_bringup/sensor_clock.py'); dst=Path(clock.__file__); shutil.copyfile(src,dst) if src.resolve()!=dst.resolve() else None; assert src.read_bytes()==dst.read_bytes()" \
+    "from pathlib import Path; import shutil; import louti_bringup; src=Path('/opt/louti/src/louti_bringup/louti_bringup'); dst=Path(louti_bringup.__file__).parent; shutil.copytree(src,dst,dirs_exist_ok=True) if src.resolve()!=dst.resolve() else None; assert all((dst/p.name).read_bytes()==p.read_bytes() for p in src.glob('*.py'))" \
     && /usr/local/bin/louti-entrypoint python3 -m unittest discover \
        -s /opt/louti/tests -p test_sensor_clock.py -v \
+    && /usr/local/bin/louti-entrypoint python3 -m unittest discover \
+       -s /opt/louti/tests -p test_body_settling.py -v \
+    && /usr/local/bin/louti-entrypoint python3 -m unittest discover \
+       -s /opt/louti/tests -p test_integration_contracts.py -v \
     && ROS_DOMAIN_ID=197 ROS_LOCALHOST_ONLY=1 \
        /usr/local/bin/louti-entrypoint python3 /opt/louti/tests/ros_sensor_clock_serialization.py
 
-LABEL io.louti.clock-fix="raw-cdr-startup-drain-preserve-epoch-v3"
+LABEL io.louti.clock-fix="raw-cdr-and-body-settling-v4"

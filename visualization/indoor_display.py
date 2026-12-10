@@ -9,16 +9,19 @@ import numpy as np
 import yaml
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
-from geometry_msgs.msg import Point
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.serialization import serialize_message, deserialize_message
+from geometry_msgs.msg import Point, TransformStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Bool, ColorRGBA, String
 from visualization_msgs.msg import Marker
+from tf2_msgs.msg import TFMessage
 from louti_bringup.geometry import load_mount, imu_from_lidar, transform, body_pose, matrix_quaternion
 from display_core import RollingCloud, decode_cloud, read_mesh
 
 WORLD = 'louti_world'
+MODEL_FRAME = 'louti_visual_body'
 PREFIX = '/louti/visualization/'
 
 
@@ -30,12 +33,16 @@ class IndoorDisplay(Node):
         lio = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
         self.mount = load_mount(cfg['body_from_lidar_file'])
         self.il = imu_from_lidar(lio['extrinsic_T'], lio['extrinsic_R'])
-        self.clouds = RollingCloud()
+        self.clouds = RollingCloud(max_points=100000)
         self.pose, self.odom_rx, self.valid_rx, self.cloud_rx = None, 0., 0., 0.
         self.valid, self.reason = False, 'Waiting for localization health'
         self.cloud_stamp, self.session = None, None
         self.cloud_header = None
-        self.model_pub = self.create_publisher(Marker, PREFIX + 'go2_model', 2)
+        self.pending_cloud = None
+        self.last_mesh_state, self.last_mesh_publish, self.model_subscribers = None, 0., 0
+        self.model_pub = self.create_publisher(Marker, PREFIX + 'go2_model',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.tf_pub = self.create_publisher(TFMessage, PREFIX + 'tf', 2)
         self.label_pub = self.create_publisher(Marker, PREFIX + 'label', 2)
         self.cloud_pub = self.create_publisher(PointCloud2, PREFIX + 'dense_cloud', qos_profile_sensor_data)
         self.status_pub = self.create_publisher(String, PREFIX + 'status', 2)
@@ -43,26 +50,31 @@ class IndoorDisplay(Node):
         self.models = {}
         for valid in (False, True):
             model = Marker()
-            model.header.frame_id = WORLD
+            model.header.frame_id = MODEL_FRAME
             model.ns, model.id, model.type = 'go2_fixed_standing_diagnostic', 0, Marker.TRIANGLE_LIST
             model.action = Marker.ADD
             model.scale.x = model.scale.y = model.scale.z = 1.
             model.color = ColorRGBA(r=1., g=1., b=1., a=1.)
-            model.lifetime.sec = 2
+            model.pose.orientation.w = 1.
+            model.frame_locked = True
             model.points = [Point(x=float(x), y=float(y), z=float(z)) for x, y, z in vertices]
             model.colors = ([ColorRGBA(r=float(r), g=float(g), b=float(b), a=float(a))
                              for r, g, b, a in colors] if valid else
                             [ColorRGBA(r=1., g=.12, b=.08, a=.6) for _ in vertices])
-            self.models[valid] = model
+            self.models[valid] = serialize_message(model)
         self.create_subscription(Odometry, '/louti/lio/odometry', self.odom, qos_profile_sensor_data)
-        self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud, qos_profile_sensor_data)
+        # Keep only the newest serialized cloud. Expensive decoding happens at
+        # most 5 Hz, not once for every incoming scan.
+        self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
         self.create_subscription(Bool, '/louti/localization_valid', self.health, 10)
         self.create_subscription(String, '/louti/localization_status', self.status, 10)
         self.create_subscription(String, '/louti/session_id', self.new_session,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_timer(.5, self.draw_model)
+        self.create_timer(.2, self.process_cloud)
         self.create_timer(1., self.draw_cloud)
-        self.get_logger().info('Display only: fixed standing mesh; raw LIO pose; 3 s / 200000 measured points. No control outputs.')
+        self.get_logger().info('Display only: cached fixed mesh + 2 Hz visual TF; 5 Hz scan input; 3 s / 100000 points at 1 Hz. No control outputs.')
 
     def new_session(self, msg):
         if self.session is not None and msg.data != self.session:
@@ -71,6 +83,8 @@ class IndoorDisplay(Node):
             deleted.ns, deleted.id = 'go2_fixed_standing_diagnostic', 0
             deleted.action = Marker.DELETE
             self.model_pub.publish(deleted)
+            self.last_mesh_state = None
+            self.pending_cloud = None
             self.clouds.clear()
             self.pose, self.cloud_stamp, self.cloud_header = None, None, None
             self.valid, self.valid_rx = False, 0.
@@ -96,7 +110,15 @@ class IndoorDisplay(Node):
         except (ValueError, TypeError, np.linalg.LinAlgError) as exc:
             self.get_logger().warning(str(exc))
 
-    def cloud(self, msg):
+    def cloud(self, raw):
+        self.pending_cloud = (raw, time.monotonic())
+
+    def process_cloud(self):
+        pending, self.pending_cloud = self.pending_cloud, None
+        if pending is None:
+            return
+        raw, received = pending
+        msg = deserialize_message(raw, PointCloud2)
         if msg.header.frame_id != WORLD:
             return
         try:
@@ -107,7 +129,7 @@ class IndoorDisplay(Node):
         stamp = msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec
         if self.cloud_stamp is not None and stamp < self.cloud_stamp:
             self.clouds.clear()
-        self.cloud_rx = time.monotonic()
+        self.cloud_rx = received
         self.clouds.add(points, self.cloud_rx)
         self.cloud_stamp, self.cloud_header = stamp, copy.deepcopy(msg.header)
 
@@ -117,9 +139,15 @@ class IndoorDisplay(Node):
         valid = fresh and self.valid and now - self.valid_rx < .5
         stamp = self.get_clock().now().to_msg()
         if self.pose is not None:
-            model = self.models[bool(valid)]
-            model.header.stamp, model.pose = stamp, self.pose
-            self.model_pub.publish(model)
+            visual_tf = TransformStamped()
+            visual_tf.header.frame_id, visual_tf.header.stamp = WORLD, stamp
+            visual_tf.child_frame_id = MODEL_FRAME
+            visual_tf.transform.translation.x = self.pose.position.x
+            visual_tf.transform.translation.y = self.pose.position.y
+            visual_tf.transform.translation.z = self.pose.position.z
+            visual_tf.transform.rotation = self.pose.orientation
+            self.tf_pub.publish(TFMessage(transforms=[visual_tf]))
+            self.refresh_mesh(bool(valid), now)
         label = Marker()
         label.header.frame_id, label.header.stamp = WORLD, stamp
         label.ns, label.id, label.type = 'diagnostic_status', 0, Marker.TEXT_VIEW_FACING
@@ -138,8 +166,17 @@ class IndoorDisplay(Node):
             'pose': 'raw LIO with actual body<-LiDAR and IMU<-LiDAR transforms',
             'localization_valid': bool(valid), 'localization_status': self.reason,
             'raw_odom_fresh': bool(fresh), 'cloud_fresh': now - self.cloud_rx < .5,
-            'window_seconds': 3., 'max_points': 200000, 'points': self.clouds.count,
+            'window_seconds': 3., 'max_points': 100000, 'points': self.clouds.count,
+            'input_decode_max_hz': 5., 'cloud_publish_hz': 1., 'model_tf_hz': 2.,
             'frame': WORLD, 'pose_smoothing': False})))
+
+    def refresh_mesh(self, valid, now):
+        subscribers = self.model_pub.get_subscription_count()
+        if (self.last_mesh_state != valid or subscribers > self.model_subscribers
+                or now - self.last_mesh_publish >= 30.):
+            self.model_pub.publish(self.models[valid])
+            self.last_mesh_state, self.last_mesh_publish = valid, now
+        self.model_subscribers = subscribers
 
     def draw_cloud(self):
         points = self.clouds.snapshot(time.monotonic())
