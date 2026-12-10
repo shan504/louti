@@ -96,7 +96,7 @@ class MissionTests(unittest.TestCase):
         self.mission.pause()
         self.mission.begin('session-A', alignment, path_world)
         goal, heading = self.mission.world_goals[0]
-        np.testing.assert_allclose(alignment[:3, :3] @ goal+alignment[:3, 3], [1., 0., 3.4])
+        np.testing.assert_allclose(alignment[:3, :3] @ goal+alignment[:3, 3], [1., 0., 3.4], atol=1e-12)
         target = inverse[:3, :3] @ [np.cos(.5), np.sin(.5), 0.]
         self.assertAlmostEqual(heading, np.arctan2(target[1], target[0]))
 
