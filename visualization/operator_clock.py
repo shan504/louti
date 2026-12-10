@@ -54,7 +54,9 @@ calibrate();setInterval(calibrate,30000);
 
 class OperatorClock:
     MAX_RTT = .12
-    MAX_UNCERTAINTY = .075
+    # Worst-case offset error plus its uncertainty must fit the click validator's
+    # 100 ms future window, including asymmetric Wi-Fi request/response delays.
+    MAX_UNCERTAINTY = .045
     TTL = 6 * 60 * 60
     CLOCK_JUMP = .25
 

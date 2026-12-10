@@ -83,6 +83,20 @@ class OperatorClockTests(unittest.TestCase):
             self.clock.calibrate(nonce, self.time.ros//1000000)
         self.assertFalse(self.clock.is_ready())
 
+    def test_asymmetric_wifi_delay_stays_inside_click_future_window(self):
+        nonce = self.clock.challenge()['nonce']
+        self.time.advance(.001)
+        client_ms = round(self.time.ros/1e6+120000)
+        self.time.advance(.079)
+        result = self.clock.calibrate(nonce, client_ms)
+        self.assertTrue(result['ready'])
+        corrected, uncertainty = self.clock.translate(self.time.ros+120000000000, self.time.ros)
+        self.assertGreaterEqual((self.time.ros-corrected-uncertainty)*1e-9, -.1)
+        nonce = self.clock.challenge()['nonce']
+        self.time.advance(.1)
+        with self.assertRaisesRegex(ValueError, '不确定度'):
+            self.clock.calibrate(nonce, self.time.ros//1000000)
+
     def test_ros_jump_invalidates_calibration_and_pending_nonces(self):
         self.calibrate()
         nonce = self.clock.challenge()['nonce']
