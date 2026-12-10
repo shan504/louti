@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Saved-map, floor-selectable indoor patrol. All writes stay in this checkout.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+container=louti-patrol
+image=louti:patrol
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Use a short map name with letters, digits, _ or -.'; }
+owned() {
+  [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$1")" == shan504/louti ]] \
+    || die "$1 is not owned by the indoor project."
+}
+usage() {
+  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | start MAP_NAME | status | logs | stop | shutdown'
+}
+[[ $# -ge 1 ]] || { usage; exit 1; }
+action="$1"; shift
+docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the project runtime/bin on PATH.'
+[[ ! -L "$root/runtime" ]] || die 'The indoor runtime directory must not be a symlink.'
+case "$action" in
+  deps)
+    [[ $# -eq 0 ]] || die 'deps takes no arguments.'
+    docker image inspect louti:foxglove >/dev/null 2>&1 || die 'Existing indoor louti:foxglove image is required.'
+    args=()
+    for key in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy; do
+      [[ -z "${!key:-}" ]] || args+=(--build-arg "$key=${!key}")
+    done
+    docker build --network host "${args[@]}" -t "$image" -f "$root/docker/Dockerfile.patrol" "$root"
+    bash "$root/scripts/patrol.sh" self-test
+    ;;
+  self-test)
+    [[ $# -eq 0 ]] || die 'self-test takes no arguments.'
+    docker image inspect "$image" >/dev/null 2>&1 || die 'Patrol image is absent.'
+    docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" \
+      -e ROS_DOMAIN_ID=197 -e ROS_LOCALHOST_ONLY=1 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+      -e HOME=/tmp/louti-test -e ROS_HOME=/tmp/louti-test/ros -e ROS_LOG_DIR=/tmp/louti-test/logs \
+      --mount "type=bind,src=$root,dst=/project-code,readonly" \
+      --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
+      python3 /project-code/tests/ros_patrol_smoke.py
+    ;;
+  prepare)
+    [[ $# -eq 2 ]] || die 'prepare requires RUN_DIRECTORY and MAP_NAME.'
+    name_ok "$2"
+    run="$(realpath -e -- "$1")"
+    [[ "$run" == "$root"/runtime/elevator/run_* && -d "$run/pcd" && -d "$run/config" ]] \
+      || die 'Select a saved run inside this indoor repository runtime/elevator/run_*.'
+    [[ ! -e "$root/runtime/patrol/maps/$2" ]] || die 'Map name already exists; use another name. Existing maps are preserved.'
+    docker image inspect "$image" >/dev/null 2>&1 || die 'Run bash scripts/patrol.sh deps once first.'
+    mkdir -p "$root/runtime/patrol/maps"
+    docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \
+      -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+      --mount "type=bind,src=$root,dst=/project-code,readonly" \
+      --mount "type=bind,src=$root/runtime,dst=/project-code/runtime" \
+      --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
+      python3 /project-code/scripts/prepare_patrol_map.py \
+      --run "/project-code/${run#"$root/"}" --name "$2" --root /project-code
+    ;;
+  start)
+    [[ $# -eq 1 ]] || die 'start requires MAP_NAME.'
+    name_ok "$1"
+    map="$root/runtime/patrol/maps/$1"
+    [[ -s "$map/metadata.json" && -s "$map/map.npz" && ! -L "$map" ]] || die 'Prepare this indoor map first.'
+    docker image inspect "$image" >/dev/null 2>&1 || die 'Run bash scripts/patrol.sh deps once first.'
+    mkdir -p "$root/runtime/patrol" "$root/runtime/elevator/display"
+    exec 8>"$root/runtime/patrol/start.lock"
+    flock -n 8 || die 'Another patrol start is in progress.'
+    if docker inspect "$container" >/dev/null 2>&1; then
+      owned "$container"
+      [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]] \
+        || die 'Patrol is already running; stop it before choosing another map.'
+      docker rm "$container" >/dev/null
+    fi
+    if docker inspect louti-indoor >/dev/null 2>&1; then
+      owned louti-indoor
+      [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.backend"}}' louti-indoor)" == elevator ]] \
+        || die 'Another indoor backend is present; stop its session normally first.'
+      if [[ "$(docker inspect -f '{{.State.Running}}' louti-indoor)" != true ]]; then
+        bash "$root/scripts/elevator.sh" start
+      fi
+    else
+      bash "$root/scripts/elevator.sh" start
+    fi
+    # Exclusive lock is also held by the mission container for its full lifetime.
+    ( flock -n 9 || die 'Another indoor navigation process is active.' ) 9>"$root/runtime/navigation.lock"
+    bash "$root/scripts/louti" disarm
+    if docker inspect louti-foxglove >/dev/null 2>&1; then
+      owned louti-foxglove
+      [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.component"}}' louti-foxglove)" == foxglove ]] \
+        || die 'Unexpected component owns the indoor display container.'
+      bash "$root/scripts/foxglove.sh" stop
+    fi
+    /usr/bin/python3 - <<'PY'
+import socket
+with socket.socket() as stream:
+    stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try: stream.bind(('0.0.0.0', 8766))
+    except OSError: raise SystemExit('Foxglove 8766 port is occupied; no unrelated process was stopped.')
+PY
+    args=()
+    [[ ! -s "$root/config/local/cyclonedds.xml" ]] \
+      || args=(-e CYCLONEDDS_URI=file:///project-config/local/cyclonedds.xml)
+    docker run -d --name "$container" --label io.louti.project=shan504/louti \
+      --label io.louti.component=patrol --label "io.louti.map=$1" \
+      --init --network host --ipc host --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" --stop-signal SIGINT \
+      --log-opt max-size=20m --log-opt max-file=3 \
+      -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+      -e HOME=/runtime/patrol/home -e ROS_HOME=/runtime/patrol/ros -e ROS_LOG_DIR=/runtime/patrol/logs \
+      "${args[@]}" \
+      --mount "type=bind,src=$root,dst=/project-code,readonly" \
+      --mount "type=bind,src=$root/config,dst=/project-config,readonly" \
+      --mount "type=bind,src=$root/runtime,dst=/runtime" \
+      --mount "type=bind,src=$root/runtime/elevator/display,dst=/display-state" \
+      --mount "type=bind,src=$map,dst=/patrol-map,readonly" \
+      --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
+      bash /project-code/scripts/patrol_run.sh
+    printf '%s\n' '巡检界面已启动，运动保持禁用。连接 ws://192.168.1.230:8766；使用 visualization/foxglove_patrol.json。' \
+      '先选机器狗所在楼层并设置初始位姿，定位就绪后添加目标，再明确点击开始巡检。' \
+      '查看运行结果：bash scripts/patrol.sh logs'
+    ;;
+  logs|status)
+    [[ $# -eq 0 ]] || die "$action takes no arguments."
+    owned "$container"
+    if [[ "$action" == logs ]]; then
+      exec docker logs --follow --tail 100 "$container"
+    fi
+    docker inspect -f 'State={{.State.Status}} Map={{index .Config.Labels "io.louti.map"}}' "$container"
+    docker logs --tail 30 "$container"
+    ;;
+  stop|shutdown)
+    [[ $# -eq 0 ]] || die "$action takes no arguments."
+    if docker inspect "$container" >/dev/null 2>&1; then
+      owned "$container"
+    fi
+    if docker inspect louti-indoor >/dev/null 2>&1; then
+      owned louti-indoor
+      if [[ "$(docker inspect -f '{{.State.Running}}' louti-indoor)" == true ]]; then
+        bash "$root/scripts/louti" disarm
+      fi
+    fi
+    if docker inspect "$container" >/dev/null 2>&1; then
+      owned "$container"
+      docker stop --time 15 "$container"
+      mkdir -p "$root/runtime/patrol/logs"
+      docker logs "$container" > "$root/runtime/patrol/logs/container-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
+      docker rm "$container"
+    fi
+    if [[ "$action" == shutdown ]] && docker inspect louti-indoor >/dev/null 2>&1; then
+      bash "$root/scripts/elevator.sh" stop
+    fi
+    ;;
+  *) usage; exit 1 ;;
+esac

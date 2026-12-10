@@ -4,6 +4,20 @@
 
 ## 当前入口：Elevator-LIO + SCAN-Planner
 
+### 保存地图后跨楼层巡检
+
+新增 `scripts/patrol.sh` 入口，直接导入已有 Elevator-LIO `runtime/elevator/run_*` 点云和轨迹，生成独立的室内地图版本。原始地图不覆盖，不要求重新示教。原 Go2 布局保留左侧全楼三维图，右侧增加一楼/二楼切换、二维位置与朝向点击；目标高度由所选楼层的实测地面和机身高度解析。跨楼层路径沿已采集的三维楼梯轨迹连接，不按上下楼层相同 XY 直连。
+
+```bash
+bash scripts/patrol.sh deps                          # 首次仅安装 SciPy，并跑断网 ROS 测试；不编译 C++
+bash scripts/patrol.sh prepare runtime/elevator/run_日期时间_编号 indoor_stairs
+bash scripts/patrol.sh start indoor_stairs           # 加载地图、启动定位和界面；不启动运动
+```
+
+在 `ws://192.168.1.230:8766` 导入 [室内巡检 Go2 布局](visualization/foxglove_patrol.json)。先选机器狗当前所在楼层，用右侧 **2D pose estimate** 点击当前位置并拖动朝向；定位通过后，用 **2D pose** 依次添加一楼、二楼目标，明确点击“开始巡检”才会请求使能运动。队列可保存、加载、暂停、继续，地图 ID 防止混用不同地图。详见 [启动与保存地图巡检](docs/PATROL.md) 和 [面板操作](docs/PATROL_PANEL.md)。
+
+定位采用以初始位姿为约束的完整三维 ICP，连续检测匹配质量；路径执行仍使用 SCAN，运动仍通过原有 Go2 门控。自动跨会话全局位置猜测、自动切换 Go2 爬楼步态不在此入口内。软件与隔离测试不等于已在实际楼梯上验证自主巡检；真实地图的可通行覆盖、定位匹配与运动通过性须在 Go2 上确认。下文 `record/navigate` 是保留的同会话示教入口。
+
 按多楼层框架要求，主定位后端改为 [Elevator-LIO](https://github.com/xiaofan4122/Elevator-LIO)，固定版本 `48687967aaf20d5fa5f66195dd4e4e9b85849bc1`。它为 SCAN-Planner 提供定位支持，支持 ROS2 Humble。**楼梯使用标准完整三维 LIO，关闭电梯轿厢模式**，避免将上楼运动解释为轿厢运动。
 
 ```bash

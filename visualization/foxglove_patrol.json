@@ -1,0 +1,459 @@
+{
+  "configById": {
+    "3D!g2initial": {
+      "followTf": "louti_map_ground",
+      "followMode": "follow-none",
+      "cameraState": {
+        "perspective": true,
+        "distance": 12,
+        "phi": 55,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "scene": {
+        "backgroundColor": "#15191d",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 0.3,
+          "lineWidth": 0
+        }
+      },
+      "transforms": {},
+      "topics": {
+        "/louti/patrol/map_cloud": {
+          "visible": true,
+          "pointSize": 1.5,
+          "colorMode": "colormap",
+          "colorField": "z",
+          "colorMap": "turbo",
+          "decayTime": 0
+        },
+        "/louti/visualization/dense_cloud": {
+          "visible": false
+        },
+        "/louti/visualization/go2_model": {
+          "visible": true
+        },
+        "/louti/patrol/goals": {
+          "visible": true
+        },
+        "/louti/patrol/route": {
+          "visible": true,
+          "lineWidth": 0.04
+        }
+      },
+      "layers": {},
+      "imageMode": {},
+      "fixedFrame": "louti_map_ground",
+      "foxglovePanelTitle": "整栋楼三维地图 / Go2 / 巡检路线"
+    },
+    "3D!g2goal": {
+      "followTf": "louti_selected_floor",
+      "followMode": "follow-none",
+      "cameraState": {
+        "perspective": false,
+        "distance": 12,
+        "phi": 0,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "scene": {
+        "backgroundColor": "#15191d",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 0.3,
+          "lineWidth": 0
+        }
+      },
+      "transforms": {},
+      "topics": {
+        "/louti/patrol/floor_grid": {
+          "visible": true,
+          "colorMode": "map",
+          "alpha": 0.45
+        },
+        "/louti/patrol/floor_cloud": {
+          "visible": true,
+          "pointSize": 1.5,
+          "colorMode": "colormap",
+          "colorField": "z",
+          "colorMap": "turbo",
+          "decayTime": 0
+        },
+        "/louti/patrol/floor_goals": {
+          "visible": true
+        },
+        "/louti/patrol/floor_live_cloud": {
+          "visible": true,
+          "pointSize": 2.0,
+          "colorMode": "flat",
+          "flatColor": "#36e5ffff",
+          "decayTime": 0
+        },
+        "/louti/patrol/floor_robot": {
+          "visible": true
+        }
+      },
+      "layers": {},
+      "imageMode": {},
+      "publish": {
+        "type": "pose",
+        "poseTopic": "/louti/patrol/goal",
+        "pointTopic": "/louti/patrol/unused_point",
+        "poseEstimateTopic": "/louti/patrol/initialpose",
+        "poseEstimateXDeviation": 0.3,
+        "poseEstimateYDeviation": 0.3,
+        "poseEstimateThetaDeviation": 0.26179939
+      },
+      "fixedFrame": "louti_selected_floor",
+      "foxglovePanelTitle": "实时扫描 / 多点导航（先选楼层）"
+    },
+    "Publish!g2enable": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"start\"}",
+      "advancedView": true,
+      "buttonText": "开始巡检（会运动）",
+      "buttonTooltip": "开始巡检（会运动）",
+      "buttonColor": "#227b3a"
+    },
+    "Publish!g2stop": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"pause\"}",
+      "advancedView": true,
+      "buttonText": "暂停运动",
+      "buttonTooltip": "暂停运动",
+      "buttonColor": "#c52430"
+    },
+    "Publish!g2cancel": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"cancel\"}",
+      "advancedView": true,
+      "buttonText": "取消巡检",
+      "buttonTooltip": "取消巡检",
+      "buttonColor": "#c52430"
+    },
+    "Image!g2camera": {
+      "followTf": "map",
+      "followMode": "follow-none",
+      "cameraState": {
+        "perspective": false,
+        "distance": 12,
+        "phi": 0,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "scene": {
+        "backgroundColor": "#15191d",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 0.3,
+          "lineWidth": 0
+        }
+      },
+      "transforms": {},
+      "topics": {
+        "/map": {
+          "visible": true,
+          "colorMode": "map",
+          "alpha": 0.65
+        },
+        "/map_cloud": {
+          "visible": true,
+          "pointSize": 1,
+          "colorMode": "colormap",
+          "colorField": "z",
+          "colorMap": "turbo",
+          "decayTime": 0
+        },
+        "/registered_cloud": {
+          "visible": true,
+          "pointSize": 2,
+          "colorMode": "flat",
+          "flatColor": "#36e5ffff",
+          "decayTime": 0
+        },
+        "/global_costmap/costmap": {
+          "visible": false,
+          "colorMode": "costmap",
+          "alpha": 0.3
+        },
+        "/local_costmap/costmap": {
+          "visible": false,
+          "colorMode": "costmap",
+          "alpha": 0.3
+        },
+        "/plan": {
+          "visible": true
+        },
+        "/local_plan": {
+          "visible": true
+        },
+        "/global_costmap/published_footprint": {
+          "visible": true
+        },
+        "/local_costmap/published_footprint": {
+          "visible": true
+        },
+        "/initialpose": {
+          "visible": true
+        },
+        "/goal_pose": {
+          "visible": true
+        },
+        "/point_cloud2": {
+          "visible": false
+        }
+      },
+      "layers": {},
+      "imageMode": {
+        "imageTopic": "/camera/image/compressed",
+        "synchronize": false
+      },
+      "publish": {
+        "type": "point",
+        "poseTopic": "/goal_pose",
+        "pointTopic": "/clicked_point",
+        "poseEstimateTopic": "/initialpose",
+        "poseEstimateXDeviation": 0.5,
+        "poseEstimateYDeviation": 0.5,
+        "poseEstimateThetaDeviation": 0.26179939
+      },
+      "cameraTopic": "/camera/image/compressed"
+    },
+    "RawMessages!g2valid": {
+      "topicPath": "/louti/patrol/localization_valid",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    },
+    "RawMessages!g2gicp": {
+      "topicPath": "/louti/patrol/localization_status",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    },
+    "RawMessages!g2operator": {
+      "topicPath": "/louti/patrol/status",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    },
+    "Publish!g2resume": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"resume\"}",
+      "advancedView": true,
+      "buttonText": "继续巡检",
+      "buttonTooltip": "继续巡检",
+      "buttonColor": "#326bb7"
+    },
+    "Publish!louti_floor_1": {
+      "topicName": "/louti/patrol/floor",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"floor_1\"}",
+      "advancedView": true,
+      "buttonText": "一楼",
+      "buttonTooltip": "一楼",
+      "buttonColor": "#326bb7"
+    },
+    "Publish!louti_floor_2": {
+      "topicName": "/louti/patrol/floor",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"floor_2\"}",
+      "advancedView": true,
+      "buttonText": "二楼",
+      "buttonTooltip": "二楼",
+      "buttonColor": "#326bb7"
+    },
+    "Publish!louti_undo": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"undo\"}",
+      "advancedView": true,
+      "buttonText": "撤销末点",
+      "buttonTooltip": "撤销末点",
+      "buttonColor": "#607d8b"
+    },
+    "Publish!louti_clear": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"clear\"}",
+      "advancedView": true,
+      "buttonText": "清空目标",
+      "buttonTooltip": "清空目标",
+      "buttonColor": "#607d8b"
+    },
+    "Publish!louti_save": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"save:patrol\"}",
+      "advancedView": true,
+      "buttonText": "保存路线",
+      "buttonTooltip": "保存路线",
+      "buttonColor": "#607d8b"
+    },
+    "Publish!louti_load": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"load:patrol\"}",
+      "advancedView": true,
+      "buttonText": "加载路线",
+      "buttonTooltip": "加载路线",
+      "buttonColor": "#607d8b"
+    },
+    "RawMessages!louti_floor": {
+      "topicPath": "/louti/patrol/display_status",
+      "diffEnabled": false,
+      "foxglovePanelTitle": "当前楼层 / 点位反馈"
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "first": {
+      "first": {
+        "first": "3D!g2initial",
+        "second": {
+          "first": {
+            "first": "Publish!louti_floor_1",
+            "second": "Publish!louti_floor_2",
+            "direction": "row",
+            "splitPercentage": 50.0
+          },
+          "second": {
+            "first": "3D!g2goal",
+            "second": {
+              "first": "Publish!louti_undo",
+              "second": {
+                "first": "Publish!louti_clear",
+                "second": {
+                  "first": "Publish!louti_save",
+                  "second": "Publish!louti_load",
+                  "direction": "row",
+                  "splitPercentage": 50.0
+                },
+                "direction": "row",
+                "splitPercentage": 33.333333333333336
+              },
+              "direction": "row",
+              "splitPercentage": 25.0
+            },
+            "direction": "column",
+            "splitPercentage": 88
+          },
+          "direction": "column",
+          "splitPercentage": 12
+        },
+        "direction": "row",
+        "splitPercentage": 50
+      },
+      "second": {
+        "first": "Publish!g2enable",
+        "second": {
+          "first": "Publish!g2stop",
+          "second": {
+            "first": "Publish!g2cancel",
+            "second": "Publish!g2resume",
+            "direction": "column",
+            "splitPercentage": 50
+          },
+          "direction": "row",
+          "splitPercentage": 55
+        },
+        "direction": "row",
+        "splitPercentage": 30
+      },
+      "direction": "column",
+      "splitPercentage": 80
+    },
+    "second": {
+      "first": "Image!g2camera",
+      "second": {
+        "first": "RawMessages!g2valid",
+        "second": {
+          "first": "RawMessages!g2gicp",
+          "second": {
+            "first": "RawMessages!g2operator",
+            "second": "RawMessages!louti_floor",
+            "direction": "column",
+            "splitPercentage": 55
+          },
+          "direction": "column",
+          "splitPercentage": 50
+        },
+        "direction": "column",
+        "splitPercentage": 25
+      },
+      "direction": "column",
+      "splitPercentage": 45
+    },
+    "direction": "row",
+    "splitPercentage": 75
+  }
+}

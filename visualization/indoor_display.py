@@ -30,7 +30,7 @@ PREFIX = '/louti/visualization/'
 class IndoorDisplay(Node):
     def __init__(self, *, node_name='louti_diagnostic_display', clouds=None,
                  input_decode_hz=5., cloud_publish_sec=1., cloud_status=None,
-                 ground_state_dir=None):
+                 ground_state_dir=None, require_map_localization=False):
         if not 0 < input_decode_hz <= 10 or not .1 <= cloud_publish_sec <= 60:
             raise ValueError('Display processing and publishing rates must be bounded')
         super().__init__(node_name)
@@ -48,6 +48,8 @@ class IndoorDisplay(Node):
         self.cloud_stamp, self.session = None, None
         self.cloud_header = None
         self.pending_cloud = None
+        self.require_map_localization = bool(require_map_localization)
+        self.map_valid, self.map_valid_rx, self.model_hidden = False, 0., False
         self.ground = GroundReference(ground_state_dir) if ground_state_dir else None
         self.last_mesh_state, self.last_mesh_publish, self.model_subscribers = None, 0., 0
         self.model_pub = self.create_publisher(Marker, PREFIX + 'go2_model',
@@ -82,6 +84,8 @@ class IndoorDisplay(Node):
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
         self.create_subscription(Bool, '/louti/localization_valid', self.health, 10)
         self.create_subscription(String, '/louti/localization_status', self.status, 10)
+        if self.require_map_localization:
+            self.create_subscription(Bool, '/louti/patrol/localization_valid', self.map_health, 10)
         self.create_subscription(String, '/louti/session_id', self.new_session,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_timer(.5, self.draw_model)
@@ -114,6 +118,9 @@ class IndoorDisplay(Node):
 
     def health(self, msg):
         self.valid, self.valid_rx = msg.data, time.monotonic()
+
+    def map_health(self, msg):
+        self.map_valid, self.map_valid_rx = msg.data, time.monotonic()
 
     def status(self, msg):
         self.reason = msg.data[:256]
@@ -175,7 +182,9 @@ class IndoorDisplay(Node):
     def draw_model(self):
         now = time.monotonic()
         fresh = self.pose is not None and now - self.odom_rx < .5
-        valid = fresh and self.valid and now - self.valid_rx < .5
+        map_ready = (not self.require_map_localization or
+                     (self.map_valid and now - self.map_valid_rx < .6))
+        valid = fresh and self.valid and now - self.valid_rx < .5 and map_ready
         stamp = self.get_clock().now().to_msg()
         self.publish_ground()
         if self.pose is not None:
@@ -187,7 +196,16 @@ class IndoorDisplay(Node):
             visual_tf.transform.translation.z = self.pose.position.z
             visual_tf.transform.rotation = self.pose.orientation
             self.tf_pub.publish(TFMessage(transforms=[visual_tf]))
-            self.refresh_mesh(bool(valid), now)
+            if map_ready:
+                self.refresh_mesh(bool(valid), now)
+                self.model_hidden = False
+            elif not self.model_hidden:
+                deleted = Marker()
+                deleted.header.frame_id = MODEL_FRAME
+                deleted.ns, deleted.id = 'go2_fixed_standing_diagnostic', 0
+                deleted.action = Marker.DELETE
+                self.model_pub.publish(deleted)
+                self.last_mesh_state, self.model_hidden = None, True
         label = Marker()
         label.header.frame_id, label.header.stamp = WORLD, stamp
         label.ns, label.id, label.type = 'diagnostic_status', 0, Marker.TEXT_VIEW_FACING
@@ -198,6 +216,8 @@ class IndoorDisplay(Node):
         label.pose.position.z += .7
         label.color = ColorRGBA(r=1., g=.8 if valid else .15, b=.1, a=1.)
         state = 'LIO HEALTH VALID' if valid else ('NO FRESH RAW ODOM' if not fresh else 'LOCALIZATION INVALID')
+        if not map_ready:
+            state = 'SAVED MAP LOCALIZATION REQUIRED / MODEL HIDDEN'
         label.text = f'{state}\nDIAGNOSTIC RAW LIO / FIXED STANDING MESH'
         label.lifetime.sec = 2
         self.label_pub.publish(label)

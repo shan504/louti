@@ -128,6 +128,9 @@ class ControlGate(Node):
         try:
             if self.count_publishers("/cmd_vel"):
                 return "other /cmd_vel publisher exists; stop the farm/control stack first"
+            for topic in ("/louti/cmd_vel", "/louti/route_valid"):
+                if self.count_publishers(topic) != 1:
+                    return topic + " must have exactly one indoor navigation publisher"
             own = (self.get_name(), self.get_namespace())
             nodes = self.get_node_names_and_namespaces()
             if sum(tuple(item) == own for item in nodes) != 1:

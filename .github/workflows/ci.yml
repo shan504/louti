@@ -13,6 +13,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  patrol-ros-transport:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build lightweight ROS transport test image
+        run: docker build -t louti:patrol-transport -f docker/Dockerfile.patrol-test .
+      - name: Test floor clicks, relocalization, queueing and no automatic motion
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none \
+            -e ROS_DOMAIN_ID=197 -e ROS_LOCALHOST_ONLY=1 \
+            -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+            -e HOME=/tmp/patrol-test -e ROS_HOME=/tmp/patrol-test/ros \
+            -e ROS_LOG_DIR=/tmp/patrol-test/logs \
+            -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+            --mount "type=bind,src=$PWD,dst=/project-code,readonly" \
+            louti:patrol-transport python3 /project-code/tests/ros_patrol_smoke.py
+
   python-and-shell:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -22,7 +42,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libeigen3-dev
-          python3 -m pip install 'numpy>=1.24,<3' 'PyYAML>=6,<7'
+          python3 -m pip install 'numpy>=1.24,<3' 'PyYAML>=6,<7' 'scipy>=1.8,<2'
       - name: Check shell syntax
         shell: bash
         run: |

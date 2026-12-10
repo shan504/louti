@@ -1,0 +1,8 @@
+# Add only a prebuilt numeric dependency; reuse installed ROS/SCAN/Foxglove.
+# Elevator-LIO keeps running in its existing separate container/image.
+FROM louti:foxglove
+USER root
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-scipy \
+    && rm -rf /var/lib/apt/lists/*
+LABEL io.louti.project="shan504/louti" io.louti.component="patrol"

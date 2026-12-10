@@ -41,12 +41,13 @@ class ElevatorDenseCloud:
         return self.display.display_points()
 
 
-def create_display_node():
+def create_display_node(*, patrol=False):
     from indoor_display import IndoorDisplay
 
     return IndoorDisplay(
         node_name='louti_elevator_display', clouds=ElevatorDenseCloud(),
         ground_state_dir='/display-state',
+        require_map_localization=patrol,
         input_decode_hz=10., cloud_publish_sec=3.5,
         cloud_status={
             'backend': 'elevator_lio', 'window_seconds': None,
@@ -58,10 +59,13 @@ def create_display_node():
 
 
 def main():
+    import argparse
     import rclpy
-
-    rclpy.init()
-    node = create_display_node()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--patrol', action='store_true')
+    args, ros_args = parser.parse_known_args()
+    rclpy.init(args=ros_args)
+    node = create_display_node(patrol=args.patrol)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
