@@ -56,5 +56,49 @@ class PatrolLayoutTests(unittest.TestCase):
         self.assertNotIn('Publish!louti_floor_2',result['configById'])
         self.assertNotIn('Publish!louti_floor_2',module.layout_leaves(result['layout']))
 
+    def test_operator_summaries_show_string_data_without_collapsed_json(self):
+        panels=self.source['configById']
+        leaves=module.layout_leaves(self.source['layout'])
+        for suffix,topic in [('state','ui_state'),('feedback','ui_feedback'),('queue','ui_queue')]:
+            key='Markdown!louti_'+suffix
+            self.assertIn(key,leaves)
+            self.assertEqual(panels[key]['renderMode'],'message')
+            self.assertEqual(panels[key]['messagePath'],'/louti/patrol/'+topic+'.data')
+            self.assertGreaterEqual(panels[key]['fontSize'],16)
+        self.assertFalse(any(key.startswith('RawMessages!') for key in leaves))
+        for key in leaves:
+            if key.startswith('Publish!'):
+                # Native Publish's editing view would expose a JSON editor and
+                # squeeze the operator's actual button out of short panels.
+                self.assertIs(panels[key]['advancedView'],False)
+
+    def test_map_workspace_is_larger_than_auxiliary_camera(self):
+        areas={}
+        def visit(tree,area=1.0):
+            if isinstance(tree,str):
+                areas[tree]=area
+                return
+            fraction=tree.get('splitPercentage',50)/100
+            visit(tree['first'],area*fraction)
+            visit(tree['second'],area*(1-fraction))
+        visit(self.source['layout'])
+        self.assertGreater(areas['3D!g2initial'],.20)
+        self.assertGreater(areas['3D!g2goal'],.20)
+        self.assertLess(areas['Image!g2camera'],.025)
+        self.assertGreater(areas['Markdown!louti_queue'],.07)
+        self.assertTrue(self.source['configById']['3D!g2initial']['topics']['/louti/patrol/goals']['visible'])
+        self.assertTrue(self.source['configById']['3D!g2goal']['topics']['/louti/patrol/floor_goals']['visible'])
+
+    def test_instructions_distinguish_selecting_publishing_and_acceptance(self):
+        help_panel=self.source['configById']['Markdown!louti_help']
+        self.assertEqual(help_panel['renderMode'],'static')
+        text=help_panel['markdown']
+        self.assertIn('http://192.168.1.230:8767',text)
+        self.assertIn('2D 位姿估计',text)
+        self.assertIn('2D 位姿',text)
+        self.assertIn('普通选择工具不会添加目标',text)
+        self.assertIn('地图出现编号且队列增加',text)
+        self.assertIn('操作反馈',text)
+
 
 if __name__=='__main__':unittest.main()

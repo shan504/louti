@@ -11,6 +11,44 @@ import numpy as np
 ACTIVE = frozenset(('preparing', 'ready', 'running', 'aligning'))
 
 
+class CommandFeedback:
+    """Acknowledgements survive periodic status and unrelated successful actions."""
+    def __init__(self):
+        self.sequence = 0
+        self.last = None
+        self.errors = {}
+
+    @staticmethod
+    def group(command):
+        command = command.split(':', 1)[0]
+        if command in ('start', 'resume', 'pause', 'cancel'):
+            return 'motion'
+        if command in ('goal', 'clear', 'undo', 'load'):
+            return 'queue'
+        return command
+
+    def record(self, command, accepted, message, **details):
+        self.sequence += 1
+        self.last = dict(seq=self.sequence, command=str(command), accepted=bool(accepted),
+                         message=str(message), **details)
+        group = self.group(command)
+        if accepted:
+            self.errors.pop(group, None)
+        else:
+            self.errors[group] = dict(seq=self.sequence, message=str(message))
+        return dict(self.last)
+
+    @property
+    def error(self):
+        return max(self.errors.values(), key=lambda value: value['seq'])['message'] if self.errors else ''
+
+    def status(self):
+        return dict(last_command=self.last, feedback_seq=self.sequence,
+                    operator_feedback=self.last['message'] if self.last else '',
+                    operator_errors={key: value['message'] for key, value in self.errors.items()},
+                    operator_error=self.error, last_operator_error=self.error)
+
+
 def angle(value):
     return math.atan2(math.sin(value), math.cos(value))
 

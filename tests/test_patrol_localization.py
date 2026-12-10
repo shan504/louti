@@ -13,6 +13,7 @@ from louti_bringup.patrol_localization import (
     AlignmentTracker, ICPMatcher, Match, apply_transform, cloud_header,
     seed_alignment, transform_difference,
     validate_calibration,
+    SeedReceipt, operator_feedback,
 )
 
 
@@ -132,6 +133,76 @@ class PatrolLocalizationTests(unittest.TestCase):
             validate_calibration(metadata, il, wrong)
         with self.assertRaises(ValueError):
             validate_calibration({}, il, bl)
+
+    def test_actual_unequal_floor_body_heights_are_used_for_explicit_seed(self):
+        floors = [{'id':'floor_1','z':-.593,'body_z':-.299},
+                  {'id':'floor_2','z':2.933,'body_z':3.460}]
+        body = transform([0.,0.,-.17], [0.,0.,0.,1.])
+        for floor in floors:
+            pose = transform([1.,2.,floor['body_z']], [0.,0.,0.,1.])
+            alignment, selected = seed_alignment(pose, body, floors, .4)
+            self.assertEqual(selected, floor['id'])
+            np.testing.assert_allclose(alignment @ body, pose)
+
+    def test_seed_rejection_and_missing_initial_pose_are_visible_in_status(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('new-live-session')
+        inputs = dict(valid=False, body_present=True, live_valid=True,
+                      cloud_age=.1, odom_age=.05, registration_running=False)
+        status = operator_feedback(tracker, receipt, 1., **inputs)
+        self.assertEqual(status['phase'], 'waiting_seed')
+        self.assertFalse(status['seed_present'])
+        self.assertEqual(status['seed_received_count'], 0)
+        self.assertIn('initial_pose', status['waiting_for'])
+        receipt.received(1.1)
+        receipt.rejected('Wait for fresh live LIO before setting initial pose')
+        status = operator_feedback(tracker, receipt, 1.2, **inputs)
+        self.assertEqual(status['phase'], 'seed_rejected')
+        self.assertEqual(status['seed_status'], 'rejected')
+        self.assertEqual(status['seed_accepted_count'], 0)
+        self.assertIn('再次设置', status['reason'])
+        self.assertEqual(status['seed_received_count'], 1)
+        receipt.received(1.3)
+        tracker.set_seed(np.eye(4))
+        receipt.accepted()
+        inputs['registration_running'] = True
+        status = operator_feedback(tracker, receipt, 1.4, **inputs)
+        self.assertEqual(status['phase'], 'matching')
+        self.assertTrue(status['seed_present'])
+        self.assertEqual(status['seed_accepted_count'], 1)
+        self.assertIsNone(status['seed_error'])
+
+    def test_retried_match_failure_is_not_hidden_by_matching_status(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('new-live-session')
+        receipt.received(1.)
+        tracker.set_seed(np.eye(4))
+        receipt.accepted()
+        failed = Match(False, np.eye(4), 'Insufficient scan/map overlap')
+        tracker.accept(failed, 2., [0.,0.,0.])
+        status = operator_feedback(tracker, receipt, 2.1, valid=False,
+            body_present=True, live_valid=True, cloud_age=.1, odom_age=.05,
+            registration_running=True, last_match=failed)
+        self.assertEqual(status['phase'], 'registration_rejected')
+        self.assertIn('重叠不足', status['reason'])
+        self.assertIn('正在重试', status['reason'])
+
+    def test_stale_registration_never_reports_ready_with_fresh_live_inputs(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('new-live-session')
+        tracker.set_seed(np.eye(4))
+        tracker.matrix = np.eye(4)
+        tracker.valid, tracker.reason, tracker.accepted_at = True, 'ready', 1.
+        receipt.received(.5)
+        receipt.accepted()
+        for running in (False, True):
+            status = operator_feedback(tracker, receipt, 3.5, valid=False,
+                body_present=True, live_valid=True, cloud_age=.1, odom_age=.05,
+                registration_running=running)
+            self.assertEqual(status['phase'], 'registration_rejected')
+            self.assertIn('过期', status['reason'])
+            self.assertNotIn('定位已就绪', status['reason'])
+            self.assertIn('map_registration', status['waiting_for'])
 
 
 if __name__ == '__main__':

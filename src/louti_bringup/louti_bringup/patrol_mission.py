@@ -20,7 +20,7 @@ import yaml
 from .configuration import robot_config
 from .geometry import transform, matrix_quaternion
 from .patrol_map import PatrolMap
-from .patrol_mission_core import ACTIVE, Goal, Mission, angle, path_distance
+from .patrol_mission_core import ACTIVE, CommandFeedback, Goal, Mission, angle, path_distance
 
 
 def plan_saved_route(map_object, start, goals):
@@ -96,6 +96,7 @@ def main(args=None):
             self.lock_generation = None
             self.last_disarm_request = -math.inf
             self.last_operator_error = ''
+            self.feedback = CommandFeedback()
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.command_pub = self.create_publisher(Twist, '/louti/cmd_vel', 1)
             self.execution_pub = self.create_publisher(Bool, '/louti/patrol/execution_enabled', 1)
@@ -103,6 +104,7 @@ def main(args=None):
             self.route_status_pub = self.create_publisher(String, '/louti/route_status', 1)
             self.active_pub = self.create_publisher(Bool, '/louti/patrol/mission_active', latched)
             self.status_pub = self.create_publisher(String, '/louti/patrol/status', latched)
+            self.ack_pub = self.create_publisher(String, '/louti/patrol/ack', latched)
             self.goals_pub = self.create_publisher(MarkerArray, '/louti/patrol/goals', latched)
             self.path_pub = self.create_publisher(RosPath, '/louti/patrol/route', latched)
             self.arm_client = self.create_client(SetBool, '/louti/arm')
@@ -172,14 +174,20 @@ def main(args=None):
 
         def on_map_status(self, msg):
             try:
-                self.map_status = json.loads(msg.data)
+                value = json.loads(msg.data)
+                if not isinstance(value, dict):
+                    raise ValueError('Map localization status must be an object')
+                self.map_status = value
                 self.map_status_rx = time.monotonic()
             except (TypeError, ValueError):
                 self.map_valid = False
 
         def on_gate_status(self, msg):
             try:
-                self.gate_status = json.loads(msg.data)
+                value = json.loads(msg.data)
+                if not isinstance(value, dict):
+                    raise ValueError('Gate status must be an object')
+                self.gate_status = value
                 self.gate_status_rx = time.monotonic()
             except (TypeError, ValueError):
                 self.gate_status = {}
@@ -221,31 +229,71 @@ def main(args=None):
                 if np.linalg.norm(np.asarray(snapped)-goal.position) > .04:
                     raise ValueError('目标高度或地面位置不匹配当前楼层')
                 self.mission.add(value['map_id'], goal.as_dict())
-                self.last_operator_error = ''
                 self.persist()
                 self.publish_visuals()
+                number = len(self.mission.goals)
+                self.acknowledge('goal', True,
+                    f'已添加第 {number} 个目标（{goal.floor_id}），当前共 {number} 点；添加目标不会运动',
+                    goal_number=number, floor_id=goal.floor_id, position=list(goal.position), yaw=goal.yaw)
             except (ValueError, TypeError, KeyError) as exc:
-                self.operator_error(exc)
+                self.operator_error(exc, command='goal')
 
-        def operator_error(self, error):
-            self.last_operator_error = str(error)
+        def acknowledge(self, command, accepted, message, **details):
+            result = self.feedback.record(command, accepted, message, **details)
+            self.last_operator_error = self.feedback.error
+            self.ack_pub.publish(String(data=json.dumps(result, ensure_ascii=False)))
+            self.publish_status()
+
+        def operator_error(self, error, command='action'):
             self.get_logger().warning(str(error))
+            self.acknowledge(command, False, str(error))
+
+        def start_blockers(self, now):
+            blockers = []
+            if self.mission.active or self.arm_future is not None:
+                blockers.append('已有任务正在启动或运行，请先暂停')
+            if not self.mission.goals:
+                blockers.append('尚未收到有效目标；请在右侧选择楼层后点位，并确认出现编号')
+            if self.armed or not 0 <= now-self.armed_rx <= .5:
+                blockers.append('运动门控尚未确认停止或状态未更新，请先暂停并等待状态恢复')
+            if not self.session or self.pose is None:
+                blockers.append('尚未收到当前建图会话的机器狗位姿，请等待雷达定位初始化')
+            elif not self.body_valid or not 0 <= now-self.body_valid_rx <= .5:
+                blockers.append('实时雷达里程计尚未就绪，请保持机器狗静止等待初始化')
+            elif (not 0 <= now-self.pose_rx <= .3
+                    or not -.1 <= self.get_clock().now().nanoseconds*1e-9-self.pose_stamp <= .3):
+                blockers.append('实时位姿数据已过期，当前不能启动运动')
+            status = self.map_status
+            if not 0 <= now-self.map_status_rx <= .5:
+                blockers.append('没有收到最新的地图定位状态，请检查巡检定位进程')
+            elif status.get('map_id') != self.map.map_id or status.get('session_id') != self.session:
+                blockers.append('地图定位与当前地图或建图会话不一致，需要重新设置初始位姿')
+            elif not self.map_valid or not 0 <= now-self.map_valid_rx <= .5:
+                if not status.get('seed_floor'):
+                    blockers.append('尚未设置地图初始位姿：先选机器狗所在楼层，用定位工具点当前位置并拖出朝向')
+                else:
+                    blockers.append('地图匹配尚未通过；请检查初始位置和朝向，等待定位状态变为有效')
+            elif self.alignment is None or not 0 <= now-self.alignment_rx <= .5:
+                blockers.append('地图坐标变换尚未就绪，请等待定位完成')
+            if not self.ownership_valid():
+                blockers.append('巡检控制话题存在冲突或尚未完成发现，不能启动运动')
+            return blockers
 
         def on_action(self, msg):
+            action = 'action'
             try:
                 action = msg.data.strip()
                 if action.startswith('{'):
                     action = json.loads(action)['action']
+                if not isinstance(action, str):
+                    raise ValueError('操作必须是 start、pause 等字符串')
                 if action in ('start', 'resume'):
                     now = time.monotonic()
-                    if self.mission.active or self.arm_future is not None:
-                        raise ValueError('已有任务启动或执行中，请先暂停')
-                    if self.armed or now-self.armed_rx > .5:
-                        raise ValueError('运动门控未明确停止，请先暂停并等待门控状态')
+                    blockers = self.start_blockers(now)
+                    if blockers:
+                        raise ValueError('未启动：'+'；'.join(blockers))
                     if not self.healthy(now):
-                        raise ValueError('当前地图定位尚未 ready，请先完成定位')
-                    if not self.mission.goals:
-                        raise ValueError('请先添加巡检目标')
+                        raise ValueError('未启动：当前地图定位数据不完整，请先完成定位')
                     self.pending_start = (action == 'resume', now)
                     self.mission.phase, self.mission.reason = 'preparing', '锁定地图定位并准备三维路线'
                     self.arm_attempted, self.arm_accepted_at = False, None
@@ -287,9 +335,17 @@ def main(args=None):
                     self.publish_visuals()
                 else:
                     raise ValueError('未知操作；使用 start/pause/resume/cancel/clear/undo/save:名称/load:名称')
-                self.last_operator_error = ''
+                messages = {
+                    'start': '已收到开始指令，正在锁定定位并规划；预检通过后才会启用运动',
+                    'resume': '已收到继续指令，将从当前位姿规划剩余目标；预检通过后才会启用运动',
+                    'pause': '已收到暂停指令，停止请求已发送；继续需明确点击继续',
+                    'cancel': '已取消任务并发送停止请求，目标队列保留',
+                    'clear': '目标队列已清空',
+                    'undo': f'已撤销末尾目标，当前共 {len(self.mission.goals)} 点',
+                }
+                self.acknowledge(action, True, messages.get(action, self.mission.reason))
             except (ValueError, TypeError, KeyError, OSError) as exc:
-                self.operator_error(exc)
+                self.operator_error(exc, command=str(action)[:128])
 
         def prepare(self, now):
             resume, requested = self.pending_start
@@ -516,11 +572,27 @@ def main(args=None):
                 self.get_logger().warning('队列进度保存失败：'+str(exc))
 
         def publish_status(self):
+            now = time.monotonic()
+            blockers = self.start_blockers(now)
             state = self.mission.snapshot()
-            state.update(localization_valid=bool(self.healthy(time.monotonic())),
-                         armed=bool(self.armed), operator_error=self.last_operator_error,
+            phases = {'idle': '等待开始', 'preparing': '正在规划', 'ready': '正在预检',
+                      'running': '正在巡检', 'aligning': '正在对齐朝向', 'paused': '已暂停',
+                      'fault': '故障停止', 'completed': '巡检完成'}
+            label = phases.get(self.mission.phase, self.mission.phase)
+            primary = (self.mission.reason if self.mission.phase == 'fault' else
+                       self.feedback.error or (self.mission.reason if self.mission.active else
+                       ('；'.join(blockers[:2]) if blockers else self.mission.reason)))
+            state.update(localization_valid=bool(self.healthy(now)),
+                         armed=bool(self.armed),
                          selected_map=self.map.map_id,
-                         ready_to_arm=bool(self.gate_status.get('ready_to_arm', False)))
+                         ready_to_arm=bool(self.gate_status.get('ready_to_arm', False)),
+                         phase_label=label,
+                         summary=f'{label}｜已完成 {self.mission.index}/{len(self.mission.goals)} 点｜{primary}',
+                         can_start=not blockers and bool(self.healthy(now)),
+                         start_blockers=blockers, start_blocked_reason='；'.join(blockers),
+                         localization_reason=str(self.map_status.get('reason', '尚无地图定位状态')),
+                         gate_blocking=str(self.gate_status.get('blocking', '尚无门控状态')),
+                         **self.feedback.status())
             self.status_pub.publish(String(data=json.dumps(state, ensure_ascii=False)))
 
         def publish_visuals(self):
@@ -539,6 +611,19 @@ def main(args=None):
                 marker.scale.x, marker.scale.y, marker.scale.z = .35, .07, .07
                 marker.color = ColorRGBA(r=.2 if index < self.mission.index else 1., g=.8, b=.2, a=1.)
                 markers.markers.append(marker)
+                label = Marker()
+                label.header.frame_id, label.header.stamp = 'louti_map', stamp
+                label.ns, label.id = 'patrol_goal_labels', index
+                label.type, label.action = Marker.TEXT_VIEW_FACING, Marker.ADD
+                label.pose.position.x, label.pose.position.y, label.pose.position.z = goal.position
+                label.pose.position.z += .25
+                label.pose.orientation.w = 1.
+                label.scale.z = .22
+                label.color = ColorRGBA(r=.1, g=.35, b=.9, a=1.)
+                floor_name = next((floor.get('label', goal.floor_id) for floor in self.map.floors
+                                   if floor['id'] == goal.floor_id), goal.floor_id)
+                label.text = f'{index+1} · {floor_name}'
+                markers.markers.append(label)
             self.goals_pub.publish(markers)
             path = RosPath()
             path.header.frame_id, path.header.stamp = 'louti_map', stamp

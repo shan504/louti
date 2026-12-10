@@ -19,6 +19,115 @@ FLOOR_FRAME = 'louti_selected_floor'
 PREFIX = '/louti/patrol/'
 
 
+def operator_error_text(error):
+    """Translate operator mistakes without changing the validation contract."""
+    text = str(error)
+    translations = (
+        ('Click in the floor navigation panel', '请在右侧“楼层地图”窗口发布点位，不要在整栋楼视图中发布。'),
+        ('Floor changed after this click', '楼层已切换，这次旧点击未添加；等当前楼层显示后重新点选。'),
+        ('Click timestamp is stale or in the future', '点击时间与机器人时间不一致，点位未添加。'),
+        ('Duplicate or out-of-order goal', '重复或过期点击未添加，请重新点选目标。'),
+        ('Duplicate or out-of-order initial pose', '重复或过期的初始位姿未提交，请重新点选。'),
+        ('Expected a pose on the selected floor plane', '请在所选楼层地面上点位置，并拖动指定朝向。'),
+        ('Invalid clicked pose', '点击位姿无效，请重新在地面上点位置并拖动指定朝向。'),
+        ('Unsupported target', '此处没有已测得的可通行地面，请在清晰的道路中间重新点选。'),
+    )
+    return next((message for prefix, message in translations if text.startswith(prefix)), text)
+
+
+class OperatorSummary:
+    """Readable UI state. Receipt freshness never authorizes robot movement."""
+    def __init__(self, selection):
+        self.selection = selection
+        self.streams = {}
+        self.received = {}
+        self.feedback = '先选机器人所在楼层，再用“2D 位姿估计”设置当前位置和朝向。'
+        self.feedback_number = 0
+        self.command_sequence = -1
+        self.seed_sequence = -1
+
+    def event(self, text):
+        self.feedback_number += 1
+        self.feedback = str(text)
+
+    def update(self, stream, value, now):
+        self.streams[stream], self.received[stream] = value, float(now)
+        if stream == 'mission':
+            command = value.get('last_command', {})
+            if isinstance(command, dict):
+                sequence = command.get('seq', -1)
+                if isinstance(sequence, int) and sequence > self.command_sequence:
+                    self.command_sequence = sequence
+                    if command.get('message'):
+                        self.event(('已确认：' if command.get('accepted') else '未执行：') + str(command['message']))
+        if stream == 'localization':
+            sequence = value.get('seed_received_count', -1)
+            if isinstance(sequence, int) and sequence > self.seed_sequence:
+                self.seed_sequence = sequence
+                if value.get('seed_status') == 'rejected':
+                    self.event('初始位姿未通过：' + str(value.get('seed_error') or value.get('reason')))
+                elif sequence > 0 and value.get('seed_status') == 'accepted':
+                    self.event('已收到初始位姿，正在进行地图匹配；定位通过后才可开始巡检。')
+
+    def fresh(self, stream, now, maximum=1.):
+        return 0. <= now-self.received.get(stream, -math.inf) <= maximum
+
+    def texts(self, now):
+        mission = self.streams.get('mission', {})
+        localization = self.streams.get('localization', {})
+        mission_fresh, localization_fresh = self.fresh('mission', now), self.fresh('localization', now)
+        floor = self.selection.floor
+        selected = str(floor.get('label', floor['id']))
+        phases = {'idle': '待命', 'preparing': '正在准备路线', 'ready': '运动预检中',
+                  'running': '正在巡检', 'aligning': '到点对齐朝向', 'paused': '已暂停',
+                  'fault': '已停止：需要处理原因', 'completed': '巡检完成'}
+        phase = phases.get(mission.get('phase'), str(mission.get('phase', '等待状态'))) if mission_fresh else '状态超时 / 未连接'
+        state = ['**点选：%s　｜　任务：%s**' % (selected, phase)]
+        if not localization_fresh:
+            state.append('定位：状态未收到或已超时，不能启动')
+        elif not localization.get('valid'):
+            state.append('定位未就绪：' + str(localization.get('reason', '请设置机器狗当前位置和朝向。')))
+        else:
+            state.append('定位：地图匹配已通过')
+        gate_fresh = self.fresh('armed', now)
+        armed = '状态未收到或已超时' if not gate_fresh else ('已启用' if self.streams.get('armed') else '未启用')
+        state.append('运动门控：' + armed)
+        if not mission_fresh:
+            state.append('下一步：等待任务状态；不能确认点位和运动状态。')
+        else:
+            if localization_fresh and localization.get('valid') and gate_fresh and mission.get('can_start'):
+                next_step = '可以点击“开始巡检”，随后检查路线和运动门控。'
+            elif mission.get('phase') in ('running', 'aligning', 'preparing', 'ready', 'fault'):
+                next_step = str(mission.get('reason', '查看操作回执。'))
+            else:
+                next_step = '不能启动：' + str(mission.get('start_blocked_reason') or '等待最新定位和运动门控状态。')
+            gate = self.streams.get('gate', {})
+            if mission.get('phase') in ('preparing', 'ready') and self.fresh('gate', now) and gate.get('blocking'):
+                next_step = '运动预检：' + str(gate['blocking'])
+            clock = self.streams.get('clock')
+            if clock is not None and not clock.get('ready'):
+                next_step = '[点击校准浏览器时间](http://192.168.1.230:8767)，完成后返回点位面板。'
+            state.append('下一步：' + next_step)
+        goals = mission.get('goals', [])
+        if not mission_fresh:
+            queue = ['点位确认状态已超时；以下为最后收到的队列。'] if goals else ['等待巡检点位确认。']
+        else:
+            queue = ['已确认 %d 个巡检点（按编号执行）' % len(goals)]
+        if not goals:
+            queue.append('右侧地图选择“2D 位姿”，点位置并拖动朝向。')
+            queue.append('添加成功后，这里和地图上会同时出现编号。')
+        for index, goal in enumerate(goals):
+            point = goal.get('position', [])
+            if len(point) != 3:
+                continue
+            label = self.selection.floors.get(goal.get('floor_id'), {}).get('label', goal.get('floor_id', '?'))
+            progress = '已完成' if goal.get('completed') else '待执行'
+            queue.append('%d. %s  X %.2f / Y %.2f m  朝向 %.0f°  %s' % (
+                index+1, label, point[0], point[1], math.degrees(float(goal.get('yaw', 0.))), progress))
+        feedback = '**操作回执 #%d**  \n%s' % (self.feedback_number, self.feedback)
+        return '  \n'.join(state), '  \n'.join(queue), feedback
+
+
 def stamp_ns(stamp):
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
@@ -61,12 +170,16 @@ class FloorSelection:
             return True
         return False
 
-    def resolve(self, frame, xyz, quaternion, source_ns, now_ns):
+    def resolve(self, frame, xyz, quaternion, source_ns, now_ns, uncertainty_ns=0):
         if frame != FLOOR_FRAME:
             raise ValueError('Click in the floor navigation panel with frame ' + FLOOR_FRAME)
-        if source_ns <= 0 or source_ns < self.selected_since_ns:
+        uncertainty_ns = int(uncertainty_ns)
+        if uncertainty_ns < 0:
+            raise ValueError('Invalid click clock uncertainty')
+        if source_ns <= 0 or source_ns-uncertainty_ns < self.selected_since_ns:
             raise ValueError('Floor changed after this click; wait for the floor view and click again')
-        if not -.1 <= (now_ns-source_ns)*1e-9 <= 5.:
+        if not (-.1 <= (now_ns-source_ns-uncertainty_ns)*1e-9
+                and (now_ns-source_ns+uncertainty_ns)*1e-9 <= 5.):
             raise ValueError('Click timestamp is stale or in the future')
         xyz, quat = np.asarray(xyz, dtype=float), np.asarray(quaternion, dtype=float)
         if xyz.shape != (3,) or quat.shape != (4,) or not np.isfinite(xyz).all() or not np.isfinite(quat).all():
@@ -110,9 +223,11 @@ def main(args=None):
     from louti_bringup.patrol_map import PatrolMap
     from louti_bringup.geometry import transform, matrix_quaternion
     from display_core import decode_cloud
+    from operator_clock import OperatorClock
 
     parser = argparse.ArgumentParser(description='Saved-map floor selection and click adaptation')
     parser.add_argument('--map', required=True)
+    parser.add_argument('--clock-port', type=int, default=8767)
     options, ros_args = parser.parse_known_args(args)
     saved_map = PatrolMap(Path(options.map))
     rclpy.init(args=ros_args)
@@ -121,7 +236,11 @@ def main(args=None):
         def __init__(self):
             super().__init__('louti_patrol_display')
             self.selection = FloorSelection(saved_map, self.get_clock().now().nanoseconds)
+            self.ui = OperatorSummary(self.selection)
+            self.operator_clock = OperatorClock(lambda: self.get_clock().now().nanoseconds)
+            self.operator_clock.start_server(host='0.0.0.0', port=options.clock_port)
             self.reason, self.last_goal = '选择楼层；先设置机器狗当前位姿，再添加巡检点。', None
+            self.error_detail = None
             self.last_seed_ns = self.last_goal_ns = 0
             self.mission_goals = []
             self.alignment = self.live_odom = self.pending_live_cloud = None
@@ -133,6 +252,8 @@ def main(args=None):
             self.grid_pub = self.create_publisher(OccupancyGrid, PREFIX+'floor_grid', latched)
             self.tf_pub = self.create_publisher(TFMessage, PREFIX+'tf', latched)
             self.status_pub = self.create_publisher(String, PREFIX+'display_status', latched)
+            self.ui_publishers = [self.create_publisher(String, PREFIX+name, latched)
+                                  for name in ('ui_state', 'ui_queue', 'ui_feedback')]
             self.goal_pub = self.create_publisher(String, PREFIX+'goal_request', 10)
             self.seed_pub = self.create_publisher(PoseWithCovarianceStamped, PREFIX+'initialpose_map', 10)
             self.floor_goals_pub = self.create_publisher(MarkerArray, PREFIX+'floor_goals', latched)
@@ -142,6 +263,9 @@ def main(args=None):
             self.create_subscription(PoseStamped, PREFIX+'goal', self.goal, 10)
             self.create_subscription(PoseWithCovarianceStamped, PREFIX+'initialpose', self.seed, 10)
             self.create_subscription(String, PREFIX+'status', self.mission_status, 10)
+            self.create_subscription(String, PREFIX+'localization_status', self.localization_status, 10)
+            self.create_subscription(String, '/louti/gate_status', self.gate_status, 10)
+            self.create_subscription(Bool, '/louti/armed', self.armed_status, 10)
             self.create_subscription(TransformStamped, PREFIX+'alignment', self.aligned, latched)
             self.create_subscription(Bool, PREFIX+'localization_valid', self.validity, 10)
             self.create_subscription(Odometry, '/louti/body_odom', self.body, qos_profile_sensor_data)
@@ -180,16 +304,24 @@ def main(args=None):
 
         def select_floor(self, msg):
             try:
+                self.error_detail = None
                 if self.selection.select(msg.data.strip(), self.get_clock().now().nanoseconds):
-                    self.reason = '已切换楼层；在当前楼层地图点位置并拖动确定朝向。'
+                    self.reason = '已切换到%s；在右侧楼层地图点位置并拖动确定朝向。' % self.selection.floor.get('label', self.selection.selected)
+                    self.ui.event(self.reason)
                     self.refresh_floor()
+                else:
+                    self.reason = '当前已是%s，所有新目标将添加到这一楼层。' % self.selection.floor.get('label', self.selection.selected)
+                    self.ui.event(self.reason)
+                    self.publish_status()
             except (ValueError, TypeError) as exc:
                 self.reject(exc)
 
         def resolve(self, header, pose):
             p, q = pose.position, pose.orientation
+            now = self.get_clock().now().nanoseconds
+            corrected, uncertainty = self.operator_clock.translate(stamp_ns(header.stamp), now)
             return self.selection.resolve(header.frame_id, [p.x,p.y,p.z], [q.x,q.y,q.z,q.w],
-                                          stamp_ns(header.stamp), self.get_clock().now().nanoseconds)
+                                          corrected, now, uncertainty)
 
         def goal(self, msg):
             try:
@@ -199,7 +331,9 @@ def main(args=None):
                 target = self.resolve(msg.header, msg.pose)
                 self.goal_pub.publish(String(data=json.dumps(target)))
                 self.last_goal, self.last_goal_ns = target, source_ns
-                self.reason = '目标已发送，接收结果见任务状态；添加目标不会启动运动。'
+                self.error_detail = None
+                self.reason = '已提交目标，等待任务节点确认编号；添加目标不会启动运动。'
+                self.ui.event(self.reason)
                 self.publish_status()
             except (ValueError, TypeError) as exc:
                 self.reject(exc)
@@ -212,6 +346,9 @@ def main(args=None):
                 target = self.resolve(msg.header, msg.pose.pose)
                 out = copy.deepcopy(msg)
                 out.header.frame_id = MAP_FRAME
+                # This is an operator action already validated against the
+                # independent browser clock handshake, not a sensor reading.
+                out.header.stamp = self.get_clock().now().to_msg()
                 p, q = out.pose.pose.position, out.pose.pose.orientation
                 p.x, p.y, p.z = target['position']
                 q.x = q.y = 0.
@@ -223,7 +360,9 @@ def main(args=None):
                 out.pose.covariance = covariance.tolist()
                 self.seed_pub.publish(out)
                 self.last_seed_ns = source_ns
+                self.error_detail = None
                 self.reason = '已提交当前楼层的三维初始位姿，等待地图匹配确认。'
+                self.ui.event(self.reason)
                 self.publish_status()
             except (ValueError, TypeError) as exc:
                 self.reject(exc)
@@ -243,14 +382,36 @@ def main(args=None):
                     if position.shape != (3,) or not np.isfinite(position).all() or not math.isfinite(float(goal.get('yaw', 0.))):
                         raise ValueError('Invalid goal pose')
                 self.mission_goals = goals
+                self.ui.update('mission', data, time.monotonic())
                 self.draw_goals()
+                self.publish_status()
             except (ValueError, TypeError, KeyError):
                 return
+
+        def localization_status(self, msg):
+            try:
+                data = json.loads(msg.data)
+                if data.get('map_id') == saved_map.map_id:
+                    self.ui.update('localization', data, time.monotonic())
+            except (ValueError, TypeError, AttributeError):
+                return
+
+        def gate_status(self, msg):
+            try:
+                data = json.loads(msg.data)
+                if isinstance(data, dict):
+                    self.ui.update('gate', data, time.monotonic())
+            except (ValueError, TypeError):
+                return
+
+        def armed_status(self, msg):
+            self.ui.update('armed', bool(msg.data), time.monotonic())
 
         def draw_goals(self):
             markers = []
             clear = Marker()
             clear.action = Marker.DELETEALL
+            clear.header.frame_id, clear.header.stamp = FLOOR_FRAME, self.get_clock().now().to_msg()
             markers.append(clear)
             for i, goal in enumerate(self.mission_goals):
                 if goal.get('floor_id') != self.selection.selected:
@@ -260,18 +421,27 @@ def main(args=None):
                     continue
                 arrow = Marker()
                 arrow.header.frame_id, arrow.header.stamp = FLOOR_FRAME, self.get_clock().now().to_msg()
-                arrow.ns, arrow.id, arrow.type, arrow.action = 'floor_goals', 2*i, Marker.ARROW, Marker.ADD
+                arrow.ns, arrow.id, arrow.type, arrow.action = 'floor_goals', 3*i, Marker.ARROW, Marker.ADD
                 arrow.pose.position.x, arrow.pose.position.y = map(float, xyz[:2])
-                arrow.pose.position.z = float(xyz[2]-self.selection.floor['z'])
+                arrow.pose.position.z = float(xyz[2]-self.selection.floor['z'])+.04
                 yaw = float(goal.get('yaw', 0.))
                 arrow.pose.orientation.z, arrow.pose.orientation.w = math.sin(yaw/2), math.cos(yaw/2)
-                arrow.scale.x, arrow.scale.y, arrow.scale.z = .35, .07, .07
-                arrow.color.r, arrow.color.g, arrow.color.b, arrow.color.a = 1., .65, .1, 1.
+                arrow.scale.x, arrow.scale.y, arrow.scale.z = .55, .13, .13
+                arrow.color.r, arrow.color.g, arrow.color.b, arrow.color.a = (0.2, .9, .3, 1.) if goal.get('completed') else (1., .55, .05, 1.)
                 markers.append(arrow)
+                base = copy.deepcopy(arrow)
+                base.id, base.type = 3*i+1, Marker.CYLINDER
+                base.pose.orientation.z, base.pose.orientation.w = 0., 1.
+                base.scale.x = base.scale.y = .33
+                base.scale.z = .04
+                base.pose.position.z = arrow.pose.position.z+.1
+                base.color.r, base.color.g, base.color.b, base.color.a = .06, .08, .12, 1.
+                markers.append(base)
                 label = copy.deepcopy(arrow)
-                label.id, label.type, label.text = 2*i+1, Marker.TEXT_VIEW_FACING, str(i+1)
-                label.scale.z, label.pose.position.z = .20, arrow.pose.position.z+.25
+                label.id, label.type, label.text = 3*i+2, Marker.TEXT_VIEW_FACING, str(i+1)
+                label.scale.z, label.pose.position.z = .32, arrow.pose.position.z+.24
                 label.pose.orientation.z, label.pose.orientation.w = 0., 1.
+                label.color.r = label.color.g = label.color.b = label.color.a = 1.
                 markers.append(label)
             self.floor_goals_pub.publish(MarkerArray(markers=markers))
 
@@ -359,14 +529,21 @@ def main(args=None):
             self.tf_pub.publish(TFMessage(transforms=transforms))
 
         def reject(self, error):
-            self.reason = str(error)
+            self.error_detail = str(error)
+            self.reason = operator_error_text(error)
+            self.ui.event('未添加 / 未提交：' + self.reason)
             self.get_logger().warning(self.reason)
             self.publish_status()
 
         def publish_status(self):
             data = self.selection.status()
-            data.update(reason=self.reason, last_goal=self.last_goal, motion_command=False)
+            clock = self.operator_clock.status()
+            data.update(reason=self.reason, last_goal=self.last_goal, motion_command=False,
+                        operator_clock=clock, error_detail=self.error_detail)
+            self.ui.update('clock', clock, time.monotonic())
             self.status_pub.publish(String(data=json.dumps(data, ensure_ascii=False)))
+            for publisher, text in zip(self.ui_publishers, self.ui.texts(time.monotonic())):
+                publisher.publish(String(data=text))
 
         def tick(self):
             count = self.map_pub.get_subscription_count()
@@ -385,6 +562,7 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        node.operator_clock.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

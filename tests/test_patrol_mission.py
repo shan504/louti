@@ -1,6 +1,7 @@
 """Pure mission regressions: no ROS process or real robot API is used."""
 from pathlib import Path
 import ast
+import json
 import math
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
-from louti_bringup.patrol_mission_core import Goal, Mission
+from louti_bringup.patrol_mission_core import CommandFeedback, Goal, Mission
 
 
 def node_method(name, namespace):
@@ -207,6 +208,87 @@ class MissionTests(unittest.TestCase):
             get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100.5e9))))
         healthy = node_method('healthy', {})
         self.assertFalse(healthy(node, 10.25))
+
+    def test_start_rejection_survives_unrelated_successful_goal_and_periodic_status(self):
+        feedback = CommandFeedback()
+        feedback.record('start', False, '未启动：尚未设置地图初始位姿')
+        feedback.record('goal', True, '已添加第 1 个目标', goal_number=1)
+        first, second = feedback.status(), feedback.status()
+        self.assertEqual(first, second)
+        self.assertEqual(first['last_command']['goal_number'], 1)
+        self.assertEqual(first['feedback_seq'], 2)
+        self.assertIn('初始位姿', first['operator_error'])
+        self.assertEqual(first['operator_errors']['motion'], first['operator_error'])
+        feedback.record('start', True, '正在准备')
+        self.assertEqual(feedback.status()['operator_error'], '')
+
+    def test_missing_localization_reports_specific_position_seed_instruction(self):
+        mission = Mission('map-A')
+        mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
+        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+            pose=np.eye(4), session='s', body_valid=True, body_valid_rx=10., pose_rx=10.,
+            pose_stamp=100., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
+            map_status={'map_id': 'map-A', 'session_id': 's', 'seed_floor': None},
+            map_valid=False, map_valid_rx=10., alignment=None, alignment_rx=0.,
+            ownership_valid=lambda: True,
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=int(100e9))))
+        blockers = node_method('start_blockers', {})(node, 10.)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn('尚未设置地图初始位姿', blockers[0])
+        self.assertIn('拖出朝向', blockers[0])
+
+    def test_accepted_goal_immediately_acknowledges_number_and_does_not_arm(self):
+        mission, acknowledgements = Mission('map-A'), []
+        node = SimpleNamespace(mission=mission,
+            map=SimpleNamespace(map_id='map-A', snap_goal=lambda floor, x, y: np.array([x, y, .4])),
+            persist=lambda: None, publish_visuals=lambda: None,
+            acknowledge=lambda *a, **kw: acknowledgements.append((a, kw)),
+            operator_error=lambda *a, **kw: self.fail(str(a)))
+        value = {'map_id': 'map-A', 'floor_id': 'floor_1', 'position': [1., 2., .4], 'yaw': .2}
+        node_method('on_goal', {'json': json, 'Goal': Goal, 'np': np})(node,
+            SimpleNamespace(data=json.dumps(value)))
+        self.assertEqual(len(mission.goals), 1)
+        self.assertEqual(mission.phase, 'idle')
+        args, details = acknowledgements[0]
+        self.assertEqual(args[:2], ('goal', True))
+        self.assertIn('第 1 个目标', args[2])
+        self.assertEqual(details['goal_number'], 1)
+        self.assertEqual(details['floor_id'], 'floor_1')
+
+    def test_start_blocker_is_acknowledged_without_starting_or_arming(self):
+        errors = []
+        node = SimpleNamespace(start_blockers=lambda now: ['尚未设置地图初始位姿'],
+                               operator_error=lambda exc, **kw: errors.append((str(exc), kw)))
+        node_method('on_action', {'time': SimpleNamespace(monotonic=lambda: 10.), 'json': json})(
+            node, SimpleNamespace(data='start'))
+        self.assertEqual(errors[0][1]['command'], 'start')
+        self.assertIn('未启动', errors[0][0])
+        self.assertIn('初始位姿', errors[0][0])
+
+    def test_full_map_markers_include_visible_number_and_floor_for_every_goal(self):
+        class Marker:
+            DELETEALL, ARROW, TEXT_VIEW_FACING, ADD = 3, 0, 9, 0
+            def __init__(self):
+                self.header = SimpleNamespace()
+                self.pose = SimpleNamespace(position=SimpleNamespace(x=0., y=0., z=0.),
+                                            orientation=SimpleNamespace(x=0., y=0., z=0., w=0.))
+                self.scale = SimpleNamespace(x=0., y=0., z=0.)
+        mission = Mission('map-A')
+        mission.add('map-A', {'floor_id': 'floor_1', 'position': [1, 2, .4], 'yaw': 0.})
+        mission.add('map-A', {'floor_id': 'floor_2', 'position': [1, 2, 3.4], 'yaw': .5})
+        outputs = []
+        node = SimpleNamespace(mission=mission, route_map=None,
+            map=SimpleNamespace(floors=[{'id': 'floor_1', 'label': '一楼'}, {'id': 'floor_2', 'label': '二楼'}]),
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: 'stamp')),
+            goals_pub=SimpleNamespace(publish=outputs.append), path_pub=SimpleNamespace(publish=lambda p: None))
+        node_method('publish_visuals', {'Marker': Marker,
+            'MarkerArray': lambda: SimpleNamespace(markers=[]),
+            'RosPath': lambda: SimpleNamespace(header=SimpleNamespace(), poses=[]),
+            'ColorRGBA': lambda **kw: SimpleNamespace(**kw), 'math': math})(node)
+        labels = [m for m in outputs[0].markers if getattr(m, 'ns', '') == 'patrol_goal_labels']
+        self.assertEqual([m.text for m in labels], ['1 · 一楼', '2 · 二楼'])
+        self.assertEqual([m.header.frame_id for m in labels], ['louti_map', 'louti_map'])
+        self.assertAlmostEqual(labels[1].pose.position.z, 3.65)
 
 
 if __name__ == '__main__':

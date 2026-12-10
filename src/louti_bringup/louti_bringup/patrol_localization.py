@@ -26,6 +26,123 @@ MAP_FRAME = 'louti_map'
 WORLD_FRAME = 'louti_world'
 
 
+def operator_reason(reason):
+    """Keep acceptance logic unchanged while making operator failures actionable."""
+    translations = {
+        'Select a floor and set the initial robot pose': '尚未设置初始位置：选择机器狗当前所在楼层，再设置当前位置和朝向。',
+        'New LIO session; set initial pose in saved map': '建图会话已更新，请在保存地图上重新设置机器狗当前位置和朝向。',
+        'Explicit initial pose is required': '尚未接收到初始位姿，请先设置机器狗当前位置和朝向。',
+        'Stop the mission before changing initial pose': '任务已锁定定位，请先停止巡检，再重新设置初始位姿。',
+        'Wait for fresh live LIO before setting initial pose': '实时定位尚未就绪或已过期；等实时定位恢复后，再次设置当前位置和朝向。',
+        'Initial pose must be converted to louti_map body coordinates': '初始位姿参考系错误，请在右侧楼层导航窗口设置。',
+        'Initial pose must identify exactly one mapped floor at body height': '初始位姿高度与楼层不匹配或楼层有歧义，请选择机器狗当前实际所在楼层。',
+        'Initial pose contradicts live gravity/body orientation': '初始朝向与实时机身姿态冲突，请在平稳站立时重新设置当前位置和朝向。',
+        'Confirming the selected floor and initial pose with three scans': '已接收初始位姿，正在用连续三帧雷达确认地图定位。',
+        'Too few saved map points near the initial pose': '所选初始位置附近地图点不足，请在实际当前位置附近的有效地图上重新设置。',
+        'Too few current scan points': '当前有效雷达点不足，等待实时点云恢复。',
+        'Insufficient scan/map overlap': '当前扫描与地图重叠不足，请核对楼层、当前位置和箭头朝向。',
+        'Insufficient robust correspondences': '地图匹配有效对应点不足，请核对初始位置和朝向。',
+        'Registration overlap or residual failed quality limits': '地图匹配质量未达标，请核对楼层、当前位置和箭头朝向。',
+        'Registration correction exceeds seeded pose limits': '匹配位置与所设初始位姿偏差过大，请更准确地设置当前位置和朝向。',
+        'Insufficient stable map surfaces for localization': '附近可用于定位的稳定墙面或地面不足，请在有清晰结构的位置初始化。',
+        'Map geometry is underconstrained; use a corner/landmark seed': '附近地图结构不足以可靠定位，请在墙角或明显地标附近初始化。',
+        'Registration uncertainty exceeds localization limits': '地图匹配不确定性过高，尚不能用于导航。',
+        'Registration deadline exceeded': '地图匹配计算超时，定位尚未确认。',
+        'Registration result arrived too late': '地图匹配结果返回过晚，已拒绝该结果。',
+        'Frozen map alignment no longer agrees with current scan': '当前扫描与已锁定地图定位不一致，需要停止后重新确认定位。',
+        'Saved-map localization audit or live sensor data is stale': '地图匹配或实时传感器数据已过期，等待连续三帧重新确认。',
+        'Current scan is stale or has an unexpected frame': '当前雷达点云过期或参考系错误。',
+        'Current body odometry is stale': '当前机身定位已过期，等待实时定位恢复。',
+        'ready': '定位已就绪，可以添加目标并准备巡检。',
+        'ready; alignment frozen for mission': '定位已就绪，当前地图定位已为巡检锁定。',
+    }
+    if reason in translations:
+        return translations[reason]
+    for prefix, label in (('Confirming localization: ', '正在确认地图定位：'),
+                          ('Reconfirming frozen alignment: ', '正在重新确认已锁定定位：')):
+        if reason.startswith(prefix):
+            return label+reason[len(prefix):].replace(' scans', ' 帧')
+    if reason.startswith('Registration failed: '):
+        return '地图匹配程序错误：'+reason[len('Registration failed: '):]
+    return '定位未就绪：'+reason
+
+
+@dataclass
+class SeedReceipt:
+    received_count: int = 0
+    accepted_count: int = 0
+    received_at: float | None = None
+    status: str = 'absent'
+    error: str | None = None
+
+    def received(self, now):
+        self.received_count += 1
+        self.received_at, self.status, self.error = now, 'received', None
+
+    def accepted(self):
+        self.accepted_count += 1
+        self.status, self.error = 'accepted', None
+
+    def rejected(self, reason):
+        self.status, self.error = 'rejected', str(reason)
+
+
+def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
+                      cloud_age, odom_age, registration_running, last_match=None):
+    """Expose which input is missing instead of a silent false validity flag."""
+    waiting = []
+    if tracker.session is None:
+        waiting.append('session')
+    if not body_present or not -.10 <= odom_age <= .30:
+        waiting.append('body_odometry')
+    if not live_valid:
+        waiting.append('live_localization')
+    if tracker.seed is None:
+        waiting.append('initial_pose')
+    if not -.10 <= cloud_age <= .55:
+        waiting.append('lidar_cloud')
+    detail = tracker.reason
+    audit_stale = tracker.matrix is not None and not 0 <= now-tracker.accepted_at <= 1.8
+    if not valid and audit_stale:
+        waiting.append('map_registration')
+        detail = 'Saved-map localization audit or live sensor data is stale'
+    if valid:
+        phase, reason = 'ready', operator_reason(detail)
+    elif receipt.error is not None:
+        phase, detail = 'seed_rejected', receipt.error
+        reason = '初始位姿未接受：'+operator_reason(detail)
+    elif tracker.session is None:
+        phase, reason = 'waiting_session', '等待室内建图会话；请确认 Elevator-LIO 已启动。'
+    elif 'body_odometry' in waiting or 'live_localization' in waiting:
+        phase, reason = 'waiting_lio', '等待新鲜有效的实时机身定位；当前不能确认地图位置。'
+    elif tracker.seed is None:
+        phase, reason = 'waiting_seed', operator_reason('Select a floor and set the initial robot pose')
+    elif 'lidar_cloud' in waiting:
+        phase, reason = 'waiting_cloud', '已接受初始位姿，等待新鲜雷达点云进行地图匹配。'
+    elif audit_stale:
+        phase, reason = 'registration_rejected', operator_reason(detail)
+    elif ((last_match is not None and not last_match.accepted)
+          or detail == 'Frozen map alignment no longer agrees with current scan'):
+        phase, reason = 'registration_rejected', operator_reason(detail)
+        if registration_running:
+            reason += ' 正在重试匹配。'
+    elif len(tracker.confirmations):
+        phase, reason = 'confirming', operator_reason(detail)
+    elif registration_running:
+        phase, reason = 'matching', '已接受初始位姿，正在匹配当前扫描和保存地图。'
+    else:
+        phase, reason = 'registration_rejected', operator_reason(detail)
+    return {
+        'phase': phase, 'reason': reason, 'reason_detail': detail,
+        'seed_present': tracker.seed is not None, 'seed_status': receipt.status,
+        'seed_received_count': receipt.received_count, 'seed_accepted_count': receipt.accepted_count,
+        'seed_error': operator_reason(receipt.error) if receipt.error else None,
+        'seed_error_detail': receipt.error,
+        'seed_received_age_sec': max(0., now-receipt.received_at) if receipt.received_at is not None else None,
+        'confirmations': len(tracker.confirmations), 'waiting_for': waiting,
+    }
+
+
 def cloud_header(raw):
     """CDR1 PointCloud2 Header only; no conversion of the large point array."""
     if not isinstance(raw, bytes) or len(raw) < 17 or raw[:2] not in (b'\x00\x00', b'\x00\x01'):
@@ -364,6 +481,7 @@ def main(args=None):
             self.armed, self.mission_active = False, False
             self.last_schedule, self.latest_match = -math.inf, None
             self.selected_floor = None
+            self.seed_receipt = SeedReceipt()
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.valid_pub = self.create_publisher(Bool, '/louti/patrol/localization_valid', 10)
             self.status_pub = self.create_publisher(String, '/louti/patrol/localization_status', 10)
@@ -391,6 +509,8 @@ def main(args=None):
                 self.tracker.set_session(msg.data)
                 self.pending, self.body = None, None
                 self.latest_match = None
+                self.seed_receipt = SeedReceipt()
+                self.selected_floor = None
 
         def on_body(self, msg):
             if msg.header.frame_id != WORLD_FRAME:
@@ -423,6 +543,7 @@ def main(args=None):
             self.tracker.locked = self.armed or self.mission_active
 
         def on_seed(self, msg):
+            self.seed_receipt.received(time.monotonic())
             try:
                 if msg.header.frame_id != MAP_FRAME:
                     raise ValueError('Initial pose must be converted to louti_map body coordinates')
@@ -435,7 +556,10 @@ def main(args=None):
                 self.tracker.set_seed(seed)
                 self.selected_floor = floor
                 self.pending = None
+                self.latest_match = None
+                self.seed_receipt.accepted()
             except ValueError as exc:
+                self.seed_receipt.rejected(str(exc))
                 self.get_logger().warning(str(exc))
 
         def tick(self):
@@ -478,14 +602,15 @@ def main(args=None):
             cloud_age, odom_age = ros_now-self.cloud_stamp, ros_now-self.body_stamp
             valid = self.tracker.current(now, cloud_age=cloud_age, odom_age=odom_age, live_valid=live)
             self.valid_pub.publish(Bool(data=valid))
-            reason = self.tracker.reason
-            if self.tracker.valid and not valid:
-                reason = 'Saved-map localization audit or live sensor data is stale'
+            feedback = operator_feedback(self.tracker, self.seed_receipt, now,
+                valid=valid, body_present=self.body is not None, live_valid=live,
+                cloud_age=cloud_age, odom_age=odom_age,
+                registration_running=self.future is not None, last_match=self.latest_match)
             match = self.latest_match
             def finite(value):
                 return float(value) if value is not None and math.isfinite(value) else None
             self.status_pub.publish(String(data=json.dumps({
-                'valid': valid, 'reason': reason, 'map_id': archive.map_id,
+                'valid': valid, **feedback, 'map_id': archive.map_id,
                 'session_id': self.tracker.session, 'locked': self.tracker.locked,
                 'alignment_generation': self.tracker.generation, 'seed_floor': self.selected_floor,
                 'generation': self.tracker.generation,
@@ -498,6 +623,9 @@ def main(args=None):
                 'condition_ratio': finite(match.condition_ratio) if match else None,
                 'position_std_m': finite(match.position_std_m) if match else None,
                 'rotation_std_rad': finite(match.rotation_std_rad) if match else None,
+                'source_count': int(match.source_count) if match else None,
+                'target_count': int(match.target_count) if match else None,
+                'correspondences': int(match.correspondences) if match else None,
             }, allow_nan=False)))
             if self.tracker.matrix is not None:
                 value = self.tracker.matrix

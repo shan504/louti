@@ -11,13 +11,24 @@ owned() {
     || die "$1 is not owned by the indoor project."
 }
 usage() {
-  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | start MAP_NAME | status | logs | stop | shutdown'
+  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | start MAP_NAME | restart MAP_NAME | status | logs | stop | shutdown'
 }
 [[ $# -ge 1 ]] || { usage; exit 1; }
 action="$1"; shift
 docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the project runtime/bin on PATH.'
 [[ ! -L "$root/runtime" ]] || die 'The indoor runtime directory must not be a symlink.'
 case "$action" in
+  restart)
+    [[ $# -eq 1 ]] || die 'restart requires MAP_NAME.'
+    name_ok "$1"
+    map="$root/runtime/patrol/maps/$1"
+    [[ -s "$map/metadata.json" && -s "$map/map.npz" && ! -L "$map" ]] || die 'Prepared map is absent; existing patrol was not stopped.'
+    docker image inspect "$image" >/dev/null 2>&1 || die 'Patrol image is absent; existing patrol was not stopped.'
+    # Restart only the indoor operator/localization container. Keep the live
+    # Elevator session and its coordinate epoch; start remains DISARMED.
+    bash "$root/scripts/patrol.sh" stop
+    exec bash "$root/scripts/patrol.sh" start "$1"
+    ;;
   deps)
     [[ $# -eq 0 ]] || die 'deps takes no arguments.'
     docker image inspect louti:foxglove >/dev/null 2>&1 || die 'Existing indoor louti:foxglove image is required.'
@@ -93,10 +104,11 @@ case "$action" in
     fi
     /usr/bin/python3 - <<'PY'
 import socket
-with socket.socket() as stream:
-    stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try: stream.bind(('0.0.0.0', 8766))
-    except OSError: raise SystemExit('Foxglove 8766 port is occupied; no unrelated process was stopped.')
+for port in (8766, 8767):
+    with socket.socket() as stream:
+        stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try: stream.bind(('0.0.0.0', port))
+        except OSError: raise SystemExit(f'Indoor UI port {port} is occupied; no unrelated process was stopped.')
 PY
     args=()
     [[ ! -s "$root/config/local/cyclonedds.xml" ]] \
@@ -117,6 +129,7 @@ PY
       --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
       bash /project-code/scripts/patrol_run.sh
     printf '%s\n' '巡检界面已启动，运动保持禁用。连接 ws://192.168.1.230:8766；使用 visualization/foxglove_patrol.json。' \
+      '先在运行 Foxglove 的同一台电脑打开 http://192.168.1.230:8767，完成点击时钟校准。' \
       '先选机器狗所在楼层并设置初始位姿，定位就绪后添加目标，再明确点击开始巡检。' \
       '查看运行结果：bash scripts/patrol.sh logs'
     ;;

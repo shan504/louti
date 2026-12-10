@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import numpy as np
@@ -124,6 +126,7 @@ def main():
     from sensor_msgs.msg import PointCloud2, PointField
     from std_msgs.msg import Bool, String
     from std_srvs.srv import SetBool
+    from visualization_msgs.msg import Marker, MarkerArray
     from louti_bringup.patrol_map import PatrolMap
     from louti_bringup.geometry import transform
 
@@ -139,6 +142,7 @@ def main():
                 super().__init__('louti_patrol_isolated_probe')
                 self.session = str(uuid.uuid4())
                 self.received, self.goals, self.seeds, self.arm_requests, self.nonzero = {}, [], [], [], []
+                self.texts, self.acks, self.floor_markers = {}, [], []
                 self.inputs_enabled = True
                 self.alignment = None
                 latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -154,6 +158,13 @@ def main():
                 for topic in ('display_status', 'localization_status', 'status'):
                     self.create_subscription(String, '/louti/patrol/'+topic,
                         lambda msg, key=topic: self.received.__setitem__(key, json.loads(msg.data)), 10)
+                for topic in ('ui_state', 'ui_queue', 'ui_feedback'):
+                    self.create_subscription(String, '/louti/patrol/'+topic,
+                        lambda msg, key=topic: self.texts.__setitem__(key, msg.data), latched)
+                self.create_subscription(String, '/louti/patrol/ack',
+                    lambda msg: self.acks.append(json.loads(msg.data)), latched)
+                self.create_subscription(MarkerArray, '/louti/patrol/floor_goals',
+                    lambda msg: setattr(self, 'floor_markers', list(msg.markers)), latched)
                 self.create_subscription(String, '/louti/patrol/goal_request',
                     lambda msg: self.goals.append(json.loads(msg.data)), 10)
                 self.create_subscription(PoseWithCovarianceStamped, '/louti/patrol/initialpose_map', self.seeds.append, 10)
@@ -208,6 +219,32 @@ def main():
                 self.live_pub.publish(Bool(data=True))
 
         probe = Probe()
+        browser_offset_ns = 120_000_000_000
+        clock_url = 'http://127.0.0.1:8767'
+        # Ignore inherited HTTP proxies: this is a loopback-only isolated test.
+        http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def browser_stamp(age_seconds=0.):
+            stamp = probe.get_clock().now().to_msg()
+            value = (stamp.sec*1_000_000_000+stamp.nanosec+browser_offset_ns
+                     -round(age_seconds*1_000_000_000))
+            stamp.sec, stamp.nanosec = divmod(value, 1_000_000_000)
+            return stamp
+
+        def clock_request(path, payload=None):
+            body = None if payload is None else json.dumps(payload).encode()
+            request = urllib.request.Request(clock_url+path, data=body,
+                headers={'Content-Type': 'application/json', 'Origin': clock_url})
+            with http.open(request, timeout=2.) as response:
+                return json.load(response)
+
+        def calibrate_browser():
+            challenge = clock_request('/challenge')
+            result = clock_request('/calibrate', {'nonce': challenge['nonce'],
+                'client_time_ms': round((probe.get_clock().now().nanoseconds+browser_offset_ns)/1_000_000)})
+            assert result['ready'], result
+            assert abs(result['offset_seconds']+browser_offset_ns*1e-9) < .1, result
+            return result
 
         def child(command, name):
             path = test_root / (name+'.log')
@@ -249,28 +286,59 @@ def main():
                   and probe.seed_pub.get_subscription_count() > 0, 15., 'Patrol nodes did not become visible')
             assert not probe.received['localization_status'].get('valid'), 'Localization must wait for explicit seed'
             seed = PoseWithCovarianceStamped()
-            seed.header.frame_id, seed.header.stamp = 'louti_selected_floor', probe.get_clock().now().to_msg()
+            seed.header.frame_id, seed.header.stamp = 'louti_selected_floor', browser_stamp()
             seed.pose.pose.orientation.w = 1.
             seed.pose.covariance[0] = seed.pose.covariance[7] = .1**2
             seed.pose.covariance[35] = .1**2
             probe.seed_pub.publish(seed)
+            until(lambda: bool(probe.received['display_status'].get('error_detail')), 3.,
+                  'An unsynchronized browser click did not produce rejection feedback')
+            assert not probe.seeds, 'The first click must not infer a clock offset or become a map seed'
+            assert not clock_request('/status')['ready']
+            calibrate_browser()
+            seed.header.stamp = browser_stamp()
+            probe.seed_pub.publish(seed)
             until(lambda: bool(probe.seeds), 5., 'Floor seed did not reach map coordinates')
             assert probe.seeds[-1].header.frame_id == 'louti_map'
             assert abs(probe.seeds[-1].pose.pose.position.z-.4) < .03
+            converted_stamp = probe.seeds[-1].header.stamp
+            converted_ns = converted_stamp.sec*1_000_000_000+converted_stamp.nanosec
+            assert -.1 <= (probe.get_clock().now().nanoseconds-converted_ns)*1e-9 < 1., \
+                'A validated browser click must be forwarded in robot ROS time'
+            until(lambda: probe.received['localization_status'].get('seed_status') == 'accepted'
+                  and probe.received['localization_status'].get('seed_received_count') == 1, 5.,
+                  'The initial pose never received an explicit localizer acknowledgment')
             until(lambda: probe.received.get('localization_status', {}).get('valid')
                   and probe.alignment is not None, 25., 'Explicit seeded localization never became valid')
             assert np.linalg.norm(probe.alignment[:3, 3]-probe.map_world[:3, 3]) < .06
-            old_stamp = probe.get_clock().now().to_msg()
+            probe.seed_pub.publish(seed)
+            until(lambda: 'Duplicate or out-of-order initial pose' in
+                  (probe.received['display_status'].get('error_detail') or ''), 3., 'Repeated seed was not rejected')
+            assert len(probe.seeds) == 1
+            # Make the stale stamp later than the first floor barrier, so this
+            # specifically exercises freshness rather than floor or replay checks.
+            until(lambda: probe.get_clock().now().nanoseconds-
+                  probe.received['display_status']['selected_since_ns'] > 6_000_000_000,
+                  7., 'Initial floor timestamp did not advance in ROS time')
+            rejected = PoseStamped()
+            rejected.header.frame_id, rejected.header.stamp = 'louti_selected_floor', browser_stamp(5.5)
+            rejected.pose.position.x, rejected.pose.position.y, rejected.pose.orientation.w = .45, .45, 1.
+            probe.goal_pub.publish(rejected)
+            until(lambda: 'Click timestamp is stale or in the future' in
+                  (probe.received['display_status'].get('error_detail') or ''), 3., 'Delayed browser click was not rejected')
+            assert not probe.goals
+            old_stamp = browser_stamp()
             probe.floor_pub.publish(String(data='floor_2'))
             until(lambda: probe.received['display_status']['selected_floor'] == 'floor_2', 5., 'Floor selector did not acknowledge upstairs')
             stale = PoseStamped()
             stale.header.frame_id, stale.header.stamp = 'louti_selected_floor', old_stamp
             stale.pose.position.x, stale.pose.position.y, stale.pose.orientation.w = .45, .45, 1.
             probe.goal_pub.publish(stale)
-            until(lambda: 'Floor changed' in probe.received['display_status'].get('reason', ''), 3., 'Old-floor click was not rejected')
+            until(lambda: 'Floor changed' in (probe.received['display_status'].get('error_detail') or ''),
+                  3., 'Old-floor click was not rejected')
             assert not probe.goals, 'A stale floor click entered the mission queue'
             goal = PoseStamped()
-            goal.header.frame_id, goal.header.stamp = 'louti_selected_floor', probe.get_clock().now().to_msg()
+            goal.header.frame_id, goal.header.stamp = 'louti_selected_floor', browser_stamp()
             goal.pose.position.x, goal.pose.position.y = .45, .45
             goal.pose.orientation.z, goal.pose.orientation.w = math.sin(.3), math.cos(.3)
             probe.goal_pub.publish(goal)
@@ -279,14 +347,27 @@ def main():
             assert probe.goals[0]['map_id'] == archive.map_id
             assert probe.goals[0]['floor_id'] == 'floor_2'
             assert abs(probe.goals[0]['position'][2]-3.4) < .03
+            until(lambda: any(a.get('command') == 'goal' and a.get('accepted')
+                              and a.get('goal_number') == 1 and a.get('floor_id') == 'floor_2' for a in probe.acks)
+                  and '1.' in probe.texts.get('ui_queue', '') and '二楼' in probe.texts.get('ui_queue', '')
+                  and any(m.action == Marker.ADD and m.type == Marker.TEXT_VIEW_FACING and m.text == '1'
+                          and m.header.frame_id == 'louti_selected_floor' for m in probe.floor_markers),
+                  5., 'Accepted goal was not acknowledged and visibly numbered on the selected floor')
+            probe.goal_pub.publish(goal)
+            until(lambda: 'Duplicate or out-of-order goal' in
+                  (probe.received['display_status'].get('error_detail') or ''), 3., 'Repeated goal was not rejected')
+            assert len(probe.goals) == 1
+            assert len(probe.received['status']['goals']) == 1
             assert not probe.nonzero and not any(probe.arm_requests)
             until(lambda: probe.received.get('localization_status', {}).get('valid'),
                   5., 'Localization did not remain available while queueing')
             probe.inputs_enabled = False
             until(lambda: not probe.received.get('localization_status', {}).get('valid', True),
                   4., 'Localization stayed valid after sensor silence')
-            print('PASS: real ROS floor selection -> seeded 3-D localization -> upstairs goal queue; '
-                  'stale clicks and sensor silence rejected; no arm request or nonzero velocity.')
+            print('PASS: HTTP-calibrated browser clock (+120 s) -> real ROS floor selection -> '
+                  'seeded 3-D localization -> acknowledged, visibly numbered upstairs goal; '
+                  'uncalibrated/stale/replayed/old-floor clicks and sensor silence rejected; '
+                  'no arm request or nonzero velocity.')
         except Exception:
             for path in logs:
                 print(f'--- {path.name} ---', file=sys.stderr)

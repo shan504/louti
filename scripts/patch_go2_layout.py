@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Adapt a Go2 Foxglove layout without changing the farm's exported layout.
+"""Adapt a copied Go2 layout to a clear indoor patrol operator view.
 
-Default template is the indoor copy derived from shan504/liosam commit
-3e983595610eb91096babf836774110aa48463ff, navigation/original_go2/docs/
-foxglove_go2_navigation.json. Only the chosen output is written.
+Original Go2 panel copy: shan504/liosam@3e983595610eb91096babf836774110aa48463ff,
+ navigation/original_go2/docs/foxglove_go2_navigation.json (read-only).
+Native Publish and Markdown config fields verified against the official SDK:
+https://github.com/foxglove/foxglove-sdk/blob/main/python/foxglove-sdk/python/foxglove/layouts/__init__.py
+MarkdownConfig uses renderMode/messagePath/fontSize; PublishConfig uses
+advancedView=false for a button without the JSON editor. No extension is needed.
 """
 import argparse
 import copy
@@ -18,24 +21,22 @@ PREFIX = '/louti/patrol/'
 def publish(topic, value, label, color='#326bb7'):
     return {'topicName': topic, 'datatype': 'std_msgs/msg/String',
             'value': json.dumps({'data': value}, ensure_ascii=False),
-            'advancedView': True, 'buttonText': label,
-            'buttonTooltip': label, 'buttonColor': color}
+            'advancedView': False, 'buttonText': label,
+            'buttonTooltip': label, 'buttonColor': color,
+            'foxglovePanelTitle': label}
+
+
+def split(first, second, direction='row', percentage=50):
+    return {'first': first, 'second': second, 'direction': direction,
+            'splitPercentage': percentage}
 
 
 def row(items):
+    if not items:
+        return None
     if len(items) == 1:
         return items[0]
-    return {'first': items[0], 'second': row(items[1:]), 'direction': 'row',
-            'splitPercentage': 100 / len(items)}
-
-
-def replace_leaf(tree, old, replacement):
-    if tree == old:
-        return copy.deepcopy(replacement)
-    if isinstance(tree, dict):
-        return {k: replace_leaf(v, old, replacement) if k in ('first','second') else copy.deepcopy(v)
-                for k,v in tree.items()}
-    return copy.deepcopy(tree)
+    return split(items[0], row(items[1:]), percentage=100/len(items))
 
 
 def layout_leaves(tree):
@@ -46,22 +47,25 @@ def layout_leaves(tree):
     return []
 
 
-def prune_leaves(tree, removed):
-    if isinstance(tree, str):
-        return None if tree in removed else tree
-    if not isinstance(tree, dict):
-        return tree
-    first, second = prune_leaves(tree.get('first'), removed), prune_leaves(tree.get('second'), removed)
-    if first is None:
-        return second
-    if second is None:
-        return first
-    return {**tree, 'first':first, 'second':second}
+def cloud_style():
+    return {'visible': True, 'pointSize': 1.2, 'colorMode': 'colormap',
+            'colorField': 'z', 'colorMap': 'turbo', 'decayTime': 0}
 
 
-def cloud_style(color='z'):
-    return {'visible': True, 'pointSize': 1.5, 'colorMode': 'colormap',
-            'colorField': color, 'colorMap': 'turbo', 'decayTime': 0}
+def markdown_message(topic, title, size):
+    return {'renderMode': 'message', 'messagePath': topic+'.data',
+            'fontSize': size, 'foxglovePanelTitle': title}
+
+
+INSTRUCTIONS = '''[**首次打开：校准点位时钟**](http://192.168.1.230:8767)
+
+用 Foxglove 所在电脑的浏览器打开；服务重启后重新校准。
+
+1. **选楼层、定位**：点右图右上角发布箭头；右键或长按选 **2D 位姿估计**，在机器狗当前位置拖出朝向。
+2. **添加目标**：切换为 **2D 位姿**，按住拖出方向后松开。普通选择工具不会添加目标。
+3. **确认编号**：地图出现编号且队列增加，才算成功；失败原因看上方“操作反馈”。
+4. **开始巡检**：点绿色按钮；看上方是否接受，或显示尚未满足的条件。
+'''
 
 
 def patch_layout(source, floors=None):
@@ -69,12 +73,8 @@ def patch_layout(source, floors=None):
     panels = out.get('configById')
     if not isinstance(panels, dict) or 'layout' not in out:
         raise ValueError('Expected a Foxglove layout export')
-    views = list(dict.fromkeys(k for k in layout_leaves(out['layout']) if k.startswith('3D!')))
-    generated = {k for k in panels if k.startswith('Publish!louti_floor_') or k in
-                 {'Publish!louti_undo','Publish!louti_clear','Publish!louti_save','Publish!louti_load','RawMessages!louti_floor'}}
-    out['layout'] = prune_leaves(out['layout'], generated)
-    for key in generated:
-        del panels[key]
+    original_leaves = list(dict.fromkeys(layout_leaves(out['layout'])))
+    views = [k for k in original_leaves if k.startswith('3D!')]
     if len(views) < 2:
         raise ValueError('The original Go2 layout must contain two 3D panels')
     floors = floors or [{'id':'floor_1','label':'一楼'}, {'id':'floor_2','label':'二楼'}]
@@ -82,16 +82,19 @@ def patch_layout(source, floors=None):
     if not floor_ids or len(set(floor_ids)) != len(floor_ids) or any(not re.fullmatch(r'floor_[1-9][0-9]*', f) for f in floor_ids):
         raise ValueError('Expected distinct floor_N identifiers')
     left, right = views[:2]
+    generated = {k for k in panels if k.startswith('Publish!louti_floor_') or k in {
+        'Publish!louti_undo','Publish!louti_clear','Publish!louti_save','Publish!louti_load',
+        'RawMessages!louti_floor','Markdown!louti_state','Markdown!louti_feedback',
+        'Markdown!louti_queue','Markdown!louti_help'}}
+    for key in generated:
+        del panels[key]
     for key in (left,right):
         panels[key].setdefault('cameraState', {})
         panels[key]['followMode'] = 'follow-none'
-        panels[key]['transforms'] = {}
-        panels[key]['layers'] = {}
-        # Explicitly remove legacy navigation topics. The preserved camera panel
-        # and unrelated custom panels are untouched.
+        panels[key]['transforms'], panels[key]['layers'] = {}, {}
         panels[key]['topics'] = {}
     panels[left].update(fixedFrame='louti_map_ground', followTf='louti_map_ground',
-                        foxglovePanelTitle='整栋楼三维地图 / Go2 / 巡检路线')
+                        foxglovePanelTitle='全楼三维地图 · 机器人与巡检路线')
     panels[left]['cameraState'].update(perspective=True, phi=55, distance=12)
     panels[left].pop('publish', None)
     panels[left]['topics'] = {
@@ -101,12 +104,13 @@ def patch_layout(source, floors=None):
         PREFIX+'goals': {'visible': True}, PREFIX+'route': {'visible': True,'lineWidth':.04},
     }
     panels[right].update(fixedFrame='louti_selected_floor', followTf='louti_selected_floor',
-                         foxglovePanelTitle='实时扫描 / 多点导航（先选楼层）')
+                         foxglovePanelTitle='楼层选点 · 激活右上角发布箭头后拖出朝向')
     panels[right]['cameraState'].update(perspective=False, phi=0, thetaOffset=0)
     panels[right]['topics'] = {
-        PREFIX+'floor_grid': {'visible':True, 'colorMode':'map', 'alpha':.45},
+        PREFIX+'floor_grid': {'visible':True,'colorMode':'map','alpha':.25},
         PREFIX+'floor_cloud': cloud_style(), PREFIX+'floor_goals': {'visible':True},
-        PREFIX+'floor_live_cloud': {'visible':True,'pointSize':2.,'colorMode':'flat','flatColor':'#36e5ffff','decayTime':0},
+        PREFIX+'floor_live_cloud': {'visible':True,'pointSize':2.,'colorMode':'flat',
+                                    'flatColor':'#36e5ffff','decayTime':0},
         PREFIX+'floor_robot': {'visible':True},
     }
     panels[right]['publish'] = {
@@ -114,64 +118,88 @@ def patch_layout(source, floors=None):
         'poseEstimateTopic':PREFIX+'initialpose','poseEstimateXDeviation':.3,
         'poseEstimateYDeviation':.3,'poseEstimateThetaDeviation':.26179939,
     }
-    action_mapping = {
-        '/control/enable': None,
-        '/navigation/cancel': ('cancel','取消巡检','#c52430'),
-        '/navigation/resume': ('resume','继续巡检','#326bb7'),
+    actions = {
+        'start': ('开始巡检（会运动）','#227b3a'),
+        'pause': ('暂停运动','#c52430'),
+        'resume': ('继续巡检','#326bb7'),
+        'cancel': ('取消巡检','#b76b12'),
     }
+    action_keys = {}
     for key, panel in list(panels.items()):
         if not key.startswith('Publish!'):
             continue
-        topic = panel.get('topicName')
+        topic, value = panel.get('topicName'), None
+        try:
+            value = json.loads(panel.get('value', '{}')).get('data')
+        except (TypeError,ValueError):
+            pass
+        action = None
         if topic == '/control/enable':
-            value = json.loads(panel.get('value', '{}')).get('data', False)
-            action = ('start','开始巡检（会运动）','#227b3a') if value else ('pause','暂停运动','#c52430')
-            panels[key] = publish(PREFIX+'action', *action)
-        elif topic in action_mapping:
-            panels[key] = publish(PREFIX+'action', *action_mapping[topic])
+            action = 'start' if value is True else 'pause'
+        elif topic == '/navigation/cancel':
+            action = 'cancel'
+        elif topic == '/navigation/resume':
+            action = 'resume'
+        elif topic == PREFIX+'action' and isinstance(value, str) and value in actions:
+            action = value
+        if action and action not in action_keys:
+            action_keys[action] = key
+            panels[key] = publish(PREFIX+'action',action,*actions[action])
+    for action, (label,color) in actions.items():
+        if action not in action_keys:
+            key = 'Publish!louti_'+action
+            action_keys[action] = key
+            panels[key] = publish(PREFIX+'action',action,label,color)
+    old_status = set()
     for key, panel in panels.items():
         if key.startswith('RawMessages!'):
             topic = panel.get('topicPath')
-            replacement = {'/localization/valid':PREFIX+'localization_valid',
-                           '/localization/status':PREFIX+'localization_status',
-                           '/operator/status':PREFIX+'status'}.get(topic)
-            if replacement:
-                panel['topicPath'] = replacement
-    buttons = []
+            if topic in {'/localization/valid','/localization/status','/operator/status',
+                         PREFIX+'localization_valid',PREFIX+'localization_status',PREFIX+'status',
+                         PREFIX+'display_status'}:
+                old_status.add(key)
+    floor_buttons=[]
     for floor in floors:
-        key = 'Publish!louti_'+str(floor['id'])
-        panels[key] = publish(PREFIX+'floor',str(floor['id']),str(floor.get('label', floor['id'])))
-        buttons.append(key)
-    extras = []
+        key='Publish!louti_'+str(floor['id'])
+        panels[key]=publish(PREFIX+'floor',str(floor['id']),str(floor.get('label',floor['id'])))
+        floor_buttons.append(key)
+    extras=[]
     for suffix,action,label in [('undo','undo','撤销末点'),('clear','clear','清空目标'),
-                                ('save','save:patrol','保存路线'),('load','load:patrol','加载路线')]:
-        key = 'Publish!louti_'+suffix
-        panels[key] = publish(PREFIX+'action', action, label, '#607d8b')
+                               ('save','save:patrol','保存路线'),('load','load:patrol','加载路线')]:
+        key='Publish!louti_'+suffix
+        panels[key]=publish(PREFIX+'action',action,label,'#607d8b')
         extras.append(key)
-    panels['RawMessages!louti_floor'] = {
-        'topicPath':PREFIX+'display_status','diffEnabled':False,
-        'foxglovePanelTitle':'当前楼层 / 点位反馈'}
-    out.pop('loutiPatrolLayout', None)
-    right_group = {'first': row(buttons), 'second': {
-        'first':right,'second':row(extras), 'direction':'column','splitPercentage':88},
-        'direction':'column','splitPercentage':12}
-    out['layout'] = replace_leaf(out['layout'],right,right_group)
-    # Keep the original camera and its bottom status stack. Add current floor
-    # status next to the existing mission status, if present; otherwise beside
-    # the floor view itself.
-    status_keys=[k for k,v in panels.items() if k.startswith('RawMessages!') and v.get('topicPath')==PREFIX+'status']
-    if status_keys:
-        out['layout']=replace_leaf(out['layout'],status_keys[0],{
-            'first':status_keys[0],'second':'RawMessages!louti_floor',
-            'direction':'column','splitPercentage':55})
+    panels['Markdown!louti_state']=markdown_message(PREFIX+'ui_state','当前状态 · 先确认定位',18)
+    panels['Markdown!louti_feedback']=markdown_message(PREFIX+'ui_feedback','操作反馈 · 添加点位 / 开始巡检',17)
+    panels['Markdown!louti_queue']=markdown_message(PREFIX+'ui_queue','已接受的巡检点 · 按编号执行',17)
+    panels['Markdown!louti_help']={'renderMode':'static','markdown':INSTRUCTIONS,
+                                  'fontSize':14,'foxglovePanelTitle':'选点与定位操作'}
+    reserved=set(generated)|set(old_status)|set(action_keys.values())|{left,right}
+    # Keep original camera/custom panels as a small auxiliary strip. Detailed
+    # JSON diagnostics remain in configById but no longer consume the main view.
+    auxiliary=[k for k in original_leaves if k in panels and k not in reserved
+               and not k.startswith('Publish!louti_') and not k.startswith('Markdown!louti_')]
+    floor_view=split(row(floor_buttons),right,'column',10)
+    map_views=split(left,floor_view,'row',48)
+    side_bottom='Markdown!louti_help'
+    if auxiliary:
+        side_bottom=split(side_bottom,row(auxiliary),'column',80)
+    side=split('Markdown!louti_queue',side_bottom,'column',52)
+    workspace=split(map_views,side,'row',77)
+    controls=split(row([action_keys[a] for a in ('start','pause','resume','cancel')]),
+                   row(extras),'column',50)
+    body=split(workspace,controls,'column',82)
+    header=split('Markdown!louti_state','Markdown!louti_feedback','row',52)
+    out['layout']=split(header,body,'column',17)
+    out.pop('loutiPatrolLayout',None)
     return out
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='Copy/adapt original Go2 layout for indoor multi-floor patrol')
+    parser=argparse.ArgumentParser(description='Adapt original Go2 layout for clear indoor floor navigation')
     parser.add_argument('--input',type=Path,default=ROOT/'visualization/foxglove_patrol.json')
     parser.add_argument('--output',type=Path,required=True)
-    parser.add_argument('--map',type=Path,help='Prepared patrol map directory, for its actual floor buttons')
+    parser.add_argument('--map',type=Path,help='Prepared patrol map directory, for actual floor buttons')
     parser.add_argument('--force',action='store_true')
     args=parser.parse_args(argv)
     if args.output.resolve()==args.input.resolve():
@@ -180,8 +208,7 @@ def main(argv=None):
         parser.error('Output exists; choose a new file or explicitly use --force')
     floors=None
     if args.map:
-        metadata=json.loads((args.map/'metadata.json').read_text())
-        floors=metadata['floors']
+        floors=json.loads((args.map/'metadata.json').read_text())['floors']
     out=patch_layout(json.loads(args.input.read_text()),floors)
     args.output.parent.mkdir(parents=True,exist_ok=True)
     args.output.write_text(json.dumps(out,ensure_ascii=False,indent=2)+'\n')

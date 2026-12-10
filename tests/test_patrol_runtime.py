@@ -46,6 +46,11 @@ if sys.argv[1]=='inspect' and 'Labels' in ' '.join(sys.argv):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([call[0] for call in calls], ['info'])
 
+    def test_restart_missing_map_preserves_existing_session(self):
+        result, calls = self.run_command('restart', 'absent_map')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([call[0] for call in calls], ['info'])
+
     def test_map_path_cannot_escape_indoor_runtime(self):
         result, calls = self.run_command('prepare', '/tmp', 'my_map')
         self.assertNotEqual(result.returncode, 0)
