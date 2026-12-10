@@ -20,6 +20,7 @@ class PatrolRuntimeTests(unittest.TestCase):
         for name in ('scripts', 'bin', 'runtime', 'docker'):
             (self.root/name).mkdir()
         shutil.copy2(ROOT/'scripts/patrol.sh', self.root/'scripts/patrol.sh')
+        shutil.copy2(ROOT/'scripts/runtime_logs.py', self.root/'scripts/runtime_logs.py')
         self.log = self.root/'calls.jsonl'
         (self.root/'bin/docker').write_text('''#!/usr/bin/env python3
 import fcntl,json,os,sys
@@ -27,7 +28,8 @@ args=sys.argv[1:]
 with open(os.environ['CALL_LOG'],'a') as f: f.write(json.dumps(args)+'\\n')
 if args[0]=='inspect' and '-f' in args:
  template=args[args.index('-f')+1]
- if 'io.louti.project' in template: print(os.environ.get('OWNER','shan504/louti'))
+ if '|' in template: print(os.environ.get('OWNER','shan504/louti')+'|'+os.environ.get('RUNNING','true'))
+ elif 'io.louti.project' in template: print(os.environ.get('OWNER','shan504/louti'))
  elif template=='{{.State.Running}}': print(os.environ.get('RUNNING','true'))
  elif 'io.louti.map' in template: print(os.environ.get('MAP_NAME','saved_map'))
 elif args[0]=='exec' and '/project-code/scripts/patrol_watch.py' in args:
@@ -39,6 +41,9 @@ elif args[0]=='exec' and '/project-code/scripts/patrol_watch.py' in args:
     print('patrol start lock remained held while following logs',file=sys.stderr)
     sys.exit(73)
  with open(os.environ['WATCH_OBSERVED'],'w') as f: f.write('watcher attached; start lock free')
+ print('任务运行状态：等待开始')
+elif args[0]=='logs':
+ print('ERROR: simulated runtime fault from '+args[-1])
 ''')
         (self.root/'bin/docker').chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.root/'bin')+':'+os.environ['PATH'], CALL_LOG=str(self.log),
@@ -133,6 +138,17 @@ elif args[0]=='exec' and '/project-code/scripts/patrol_watch.py' in args:
         self.assert_readonly_calls(calls)
         self.assertFalse(any(call[0] == 'exec' for call in calls))
         self.assertIn(['logs', '--tail', '60', 'louti-patrol'], calls)
+
+    def test_logs_show_both_raw_failures_and_live_operator_status(self):
+        result, calls = self.run_command('logs')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[louti-indoor] ERROR: simulated runtime fault', result.stdout)
+        self.assertIn('[louti-patrol] ERROR: simulated runtime fault', result.stdout)
+        self.assertIn('[运行状态] 任务运行状态：等待开始', result.stdout)
+        self.assertIn('Ctrl+C 只退出日志', result.stdout)
+        for name in ('louti-indoor', 'louti-patrol'):
+            self.assertIn(['logs', '--tail', '25', '--follow', name], calls)
+        self.assert_readonly_calls(calls)
 
     def test_console_has_no_ros_publishers_clients_or_mutating_subprocess(self):
         tree = ast.parse((ROOT/'scripts/patrol_watch.py').read_text())

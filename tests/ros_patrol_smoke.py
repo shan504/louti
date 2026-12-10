@@ -311,6 +311,12 @@ def main():
             assert not probe.seeds, 'The first click must not infer a clock offset or become a map seed'
             assert not clock_request('/status')['ready']
             calibrate_browser()
+            # Discovery of the UI is not evidence that the separate localizer
+            # has received its first body/validity messages. Wait for that
+            # explicit status before testing a valid seed (startup rejection
+            # is correct when it has not received them yet).
+            until(lambda: probe.received['localization_status'].get('waiting_for') == ['initial_pose'],
+                  8., 'Live LIO inputs were not ready for the initial-pose transport test')
             seed.header.stamp = browser_stamp()
             probe.seed_pub.publish(seed)
             until(lambda: bool(probe.seeds), 5., 'Floor seed did not reach map coordinates')

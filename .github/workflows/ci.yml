@@ -33,6 +33,7 @@ jobs:
             --mount "type=bind,src=$PWD,dst=/project-code,readonly" \
             louti:patrol-transport python3 /project-code/tests/ros_patrol_smoke.py
       - name: Test isolated continuous replay and stop watchdogs
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail

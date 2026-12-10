@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Saved-map, floor-selectable indoor patrol. All writes stay in this checkout.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; printf "\n室内运行命令异常：%s 第 %s 行，退出码 %s。\n" "${BASH_SOURCE[0]}" "$LINENO" "$rc" >&2' ERR
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 container=louti-patrol
 image=louti:patrol
@@ -205,6 +206,9 @@ PY
     if [[ "$action" == raw-logs ]]; then
       exec docker logs --follow --tail 100 "$container"
     fi
+    if [[ "$action" == logs ]]; then
+      exec /usr/bin/python3 -u "$root/scripts/runtime_logs.py"
+    fi
     docker inspect -f 'State={{.State.Status}} Map={{index .Config.Labels "io.louti.map"}}' "$container"
     if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]]; then
       docker logs --tail 60 "$container"
@@ -228,17 +232,20 @@ PY
     if docker inspect louti-indoor >/dev/null 2>&1; then
       owned louti-indoor
       if [[ "$(docker inspect -f '{{.State.Running}}' louti-indoor)" == true ]]; then
+        printf '%s\n' '正在请求停止室内运动……'
         bash "$root/scripts/louti" disarm
       fi
     fi
     if docker inspect "$container" >/dev/null 2>&1; then
       owned "$container"
+      printf '%s\n' '正在停止旧巡检进程 louti-patrol……'
       docker stop --time 15 "$container"
       mkdir -p "$root/runtime/patrol/logs"
       docker logs "$container" > "$root/runtime/patrol/logs/container-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
       docker rm "$container"
     fi
     if [[ "$action" == shutdown ]] && docker inspect louti-indoor >/dev/null 2>&1; then
+      printf '%s\n' '正在停止旧里程计 louti-indoor；已有保存地图不变……'
       bash "$root/scripts/elevator.sh" stop
     fi
     ;;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Follow the actual indoor survey; preparation never requests motion.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; printf "\n回放启动/日志异常：%s 第 %s 行，退出码 %s。\n" "${BASH_SOURCE[0]}" "$LINENO" "$rc" >&2' ERR
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 owned() {
@@ -24,6 +25,7 @@ case "$action" in
     docker image inspect louti:elevator >/dev/null 2>&1 || die 'Existing louti:elevator image is required.'
     # Verify saved geometry offline before stopping a working session. No ROS
     # graph, hardware network, map write or build is involved.
+    printf '%s\n' '[1/3] 正在读取保存地图与原始轨迹……'
     docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
       --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \
       --mount "type=bind,src=$root,dst=/project-code,readonly" \
@@ -47,10 +49,12 @@ case "$action" in
     # A fresh low-load LIO session removes accumulated old scans. Its new
     # coordinate epoch is re-registered to the immutable saved map/start.
     if [[ "$switch" == true || "$action" == restart ]]; then
+      printf '%s\n' '[2/3] 正在停止旧室内进程，准备清除积压扫描……'
       bash "$root/scripts/patrol.sh" shutdown
     fi
     export LOUTI_RUNTIME_PROFILE=replay
-    exec bash "$root/scripts/patrol.sh" start "$@"
+    printf '%s\n' '[3/3] 正在启动连续复走；随后直接显示实时运行日志。'
+    bash "$root/scripts/patrol.sh" start "$@"
     ;;
   run|pause|cancel)
     [[ $# -eq 0 ]] || die "$action takes no arguments."

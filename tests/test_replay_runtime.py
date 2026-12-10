@@ -56,6 +56,8 @@ with open(os.environ['CALL_LOG'],'a') as stream:
  stream.write(json.dumps({'tool':'patrol','args':sys.argv[1:],
   'execution':os.environ.get('LOUTI_EXECUTION_MODE'),
   'profile':os.environ.get('LOUTI_RUNTIME_PROFILE')})+'\\n')
+if sys.argv[1:] == ['shutdown'] and os.environ.get('SHUTDOWN_FAIL') == '1':
+ sys.exit(17)
 PY
 ''')
         self.env = dict(os.environ, PATH=str(self.root/'bin')+':'+os.environ['PATH'],
@@ -170,6 +172,16 @@ PY
         self.assertEqual(commands[0][-1], '{data: start}')
         self.assertIn('/louti/patrol/action', commands[0])
         self.assertEqual([row['args'] for row in calls if row['tool'] == 'patrol'], [['logs']])
+
+    def test_shutdown_failure_is_visible_and_cannot_continue_to_start(self):
+        self.create_map()
+        existing = {'louti-indoor': self.owned(backend='elevator', profile='mapping')}
+        result, calls = self.command('start', 'saved_map', containers=existing, SHUTDOWN_FAIL='1')
+        self.assertEqual(result.returncode, 17)
+        self.assertIn('[2/3] 正在停止旧室内进程', result.stdout)
+        self.assertIn('退出码 17', result.stderr)
+        self.assertNotIn('[3/3]', result.stdout)
+        self.assertEqual([row['args'] for row in calls if row['tool'] == 'patrol'], [['shutdown']])
         invalid_rows = [self.owned(execution='patrol', running=True),
                         self.owned(execution='replay', running=False),
                         {'project': 'farm', 'execution': 'replay', 'running': True}]
