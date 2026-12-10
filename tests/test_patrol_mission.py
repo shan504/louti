@@ -129,9 +129,14 @@ class ContinuousReplayTests(unittest.TestCase):
         np.testing.assert_array_equal(result, points)
         self.assertIsNot(result, points)
         self.assertEqual(indices, [40])
-        for start in (points[20], points[0]+[0., 0., .21]):
+        result, indices = prepare_saved_replay(replay, points[0]+[0., .25, 0.], .4)
+        np.testing.assert_array_equal(result, points)
+        self.assertEqual(indices, [40])
+        for start in (points[20], points[0]+[0., 0., .31]):
             with self.assertRaisesRegex(ValueError, '原建图起点'):
                 prepare_saved_replay(replay, start, .4)
+        with self.assertRaisesRegex(ValueError, '原建图起点'):
+            prepare_saved_replay(replay, points[0]+[0., .25, 0.], .2)
 
     def test_replay_ready_requires_fresh_route_and_session_bound_status(self):
         node = SimpleNamespace(execution_mode='replay', replay_route_id='route-A', session='session-A',

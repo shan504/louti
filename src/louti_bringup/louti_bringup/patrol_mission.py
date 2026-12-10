@@ -28,8 +28,8 @@ from .taught_route import load_replay_route
 def prepare_saved_replay(replay, start_map, corridor):
     """Keep survey order exactly; a near path crossing is not a replay start."""
     start = np.asarray(start_map, dtype=float)
-    limit = min(float(corridor), .20)
-    if start.shape != (3,) or not np.isfinite(start).all() or not .05 <= limit <= .20:
+    limit = min(float(corridor), .30)
+    if start.shape != (3,) or not np.isfinite(start).all() or not .05 <= limit <= .30:
         raise ValueError('连续轨迹起点或路线走廊参数无效')
     distance = float(np.linalg.norm(start-replay.points[0]))
     if distance > limit:

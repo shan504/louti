@@ -122,7 +122,7 @@ class StairEntryFollowingTests(unittest.TestCase):
         self.assertAlmostEqual(follower.nearby_prefix(np.array(points[0]), 0.), follower.arc[1])
         self.assertEqual(follower.nearby_prefix(np.array([0.,0.,3.4]), 0.), 0.)
 
-    def test_preflight_never_consumes_progress_and_real_half_turn_is_retained(self):
+    def test_preflight_never_consumes_progress(self):
         follower = core()
         sample = DATA['samples'][0]
         follower.progress = float(follower.arc[6])
@@ -131,11 +131,29 @@ class StairEntryFollowingTests(unittest.TestCase):
         pose = np.asarray(sample['position'])
         follower.tick(1., pose, sample['yaw_rad'], ObstacleCloud([pose], pose), enabled=False)
         self.assertEqual(follower.progress, before)
-        straight = SurveyFollower([[0.,0.,.4],[.3,0.,.4],[.6,0.,.4]], collision_check_enabled=False)
-        pose = np.array([0.,0.,.4])
-        result = straight.tick(1., pose, math.pi, ObstacleCloud([pose], pose), enabled=True)
-        self.assertFalse(result.ready)
-        self.assertIn('180', result.reason)
+
+    def test_landing_reversal_turns_without_fault_or_skipping_route(self):
+        points = [[0.,0.,1.4],[.3,0.,1.4],[.6,0.,1.4],
+                  [.3,0.,1.4],[0.,0.,1.4],[-.3,0.,1.6]]
+        follower = SurveyFollower(points, collision_check_enabled=False)
+        follower.progress = float(follower.arc[2])
+        follower.started = True
+        pose, yaw = follower.points[2].copy(), 0.
+        cloud = ObstacleCloud([pose], pose)
+        for step in range(250):
+            result = follower.tick(1.+step*.05, pose, yaw, cloud, enabled=True)
+            self.assertTrue(result.ready, result.reason)
+            self.assertIsNone(follower.fault)
+            self.assertAlmostEqual(follower.progress, follower.arc[2])
+            self.assertFalse(result.completed)
+            if result.command[0] > 0.:
+                break
+            self.assertEqual(result.command[:2], (0., 0.))
+            self.assertGreater(result.command[2], 0.)
+            yaw = angle(yaw+result.command[2]*.05)
+        else:
+            self.fail('Landing reversal never resumed forward motion')
+        self.assertLess(abs(angle(math.pi-yaw)), .6)
 
 
 if __name__ == '__main__':

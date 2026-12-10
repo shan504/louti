@@ -6,7 +6,7 @@ livox_config_file: /project-config/local/livox.json
 fastlio_config_file: /project-config/fastlio.yaml
 max_vx: 0.20
 replay_max_vx: 0.30
-replay_corridor_radius_m: 0.30
+replay_corridor_radius_m: 0.40
 max_vy: 0.08
 max_yaw: 0.35
 corridor_radius_m: 0.20

@@ -80,7 +80,8 @@ class SensorTimingTests(unittest.TestCase):
             self.assertEqual(motion_profile(cfg, profile), cfg)
         replay = motion_profile(cfg, 'replay')
         self.assertEqual(replay['max_vx'], .3)
-        self.assertEqual(replay['corridor_radius_m'], .3)
+        self.assertEqual(replay['corridor_radius_m'], .4)
+        self.assertEqual(motion_profile(dict(cfg, replay_corridor_radius_m=.25), 'replay')['corridor_radius_m'], .25)
         self.assertEqual(cfg['max_vx'], .2)
         self.assertEqual(cfg['corridor_radius_m'], .2)
         for key in ('replay_max_vx', 'replay_corridor_radius_m'):

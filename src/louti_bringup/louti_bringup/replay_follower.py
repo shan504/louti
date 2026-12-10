@@ -100,6 +100,7 @@ def main(args=None):
                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
             self.create_timer(.05, self.tick)
             self.get_logger().info(f'复走巡航上限 {core.max_speed:.2f} m/s；转弯和终点按需减速')
+            self.get_logger().info(f'复走轨迹偏差容差 {core.corridor:.2f} m；转弯角度故障限制已取消，允许平台折返转弯')
             if collision_check_enabled:
                 self.get_logger().info(
                     f'复走碰撞范围：机身半径 {physical_radius:.2f} m，额外余量 {core.radius-physical_radius:.2f} m；'

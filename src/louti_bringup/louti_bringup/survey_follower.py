@@ -329,7 +329,7 @@ class SurveyFollower:
         target = self.point(lookahead)
         recovered = 0.
         # Only recover a degenerate carrot, not every corner or reverse leg.
-        # Preflight must not consume progress or hide a wrong initial heading.
+        # Preflight must not consume progress.
         if enabled and lookahead < self.total and np.linalg.norm(target[:2]-position[:2]) < .15:
             accepted = self.nearby_prefix(position, self.progress)
             recovered = accepted-self.progress
@@ -347,8 +347,9 @@ class SurveyFollower:
                                 route_distance_m=float(distance), max_speed_mps=self.max_speed,
                                 collision_check_enabled=self.collision_check_enabled,
                                 transient_clouds_filtered=self.transient_clouds_filtered)
-        if not completed and abs(error) > 2.8:
-            return self.fail('实测路线需要接近 180 度原地掉头，请先调整起始朝向或路线', enabled)
+        # A stair landing can legitimately reverse the route heading. Turn
+        # toward the ordered target at any angle without latching a fault;
+        # keep translation zero until aligned, using the same yaw-rate limit.
         wanted_speed = min(self.max_speed, math.sqrt(max(0., 2*.3*remaining)))
         wanted_speed *= max(0., math.cos(error))**2
         if abs(error) > .6 or completed or not enabled:

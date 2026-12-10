@@ -82,11 +82,13 @@ class SurveyFollowerTests(unittest.TestCase):
             actuation = gate.step(t)
         self.assertAlmostEqual(result.command[0], .3)
         self.assertAlmostEqual(actuation.vx, .3)
-        # Tracking can correct a 25 cm lateral error without jumping route order.
+        # Tracking can correct a 35 cm lateral error without jumping route order.
         core = SurveyFollower(route, corridor=cfg['corridor_radius_m'])
-        result = core.tick(1., [0., .25, .4], 0., clear_cloud(), enabled=True)
+        result = core.tick(1., [0., .35, .4], 0., clear_cloud(), enabled=True)
         self.assertTrue(result.ready, result.reason)
-        result = core.tick(1.05, [0., .31, .4], 0., clear_cloud(), enabled=True)
+        self.assertEqual(core.progress, 0.)
+        self.assertLess(result.command[2], 0.)
+        result = core.tick(1.05, [0., .41, .4], 0., clear_cloud(), enabled=True)
         self.assertFalse(result.ready)
         self.assertEqual(result.command, (0., 0., 0.))
 
@@ -285,12 +287,38 @@ class SurveyFollowerTests(unittest.TestCase):
         ground_path = np.array([[0., 0., .4], [.2, 0., .4], [.2, 0., .8], [0., 0., .8]])
         self.assertFalse(cloud.clear(probes, .24, .4, ground_path))
 
-    def test_near_half_turn_and_discontinuous_route_are_rejected(self):
+    def test_half_turn_rotates_then_resumes_forward_without_fault(self):
         points = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
-        result = SurveyFollower(points).tick(1., points[0], math.pi, clear_cloud(), enabled=True)
-        self.assertFalse(result.ready)
-        self.assertIn('180', result.reason)
+        for initial_yaw in (math.pi, math.pi-.01, -math.pi+.01):
+            with self.subTest(initial_yaw=initial_yaw):
+                follower = SurveyFollower(points)
+                yaw = initial_yaw
+                for step in range(250):
+                    result = follower.tick(1.+step*.05, points[0], yaw,
+                                           clear_cloud(), enabled=True)
+                    self.assertTrue(result.ready, result.reason)
+                    self.assertIsNone(follower.fault)
+                    self.assertLessEqual(abs(result.command[2]), follower.max_yaw)
+                    if result.command[0] > 0.:
+                        break
+                    self.assertEqual(result.command[:2], (0., 0.))
+                    self.assertNotEqual(result.command[2], 0.)
+                    yaw += result.command[2]*.05
+                else:
+                    self.fail('Half-turn never resumed forward motion')
+                self.assertLess(abs(yaw), .6)
+                self.assertEqual(follower.progress, 0.)
+
+    def test_half_turn_preflight_does_not_move_or_consume_route(self):
+        points = np.array([[0, 0, .4], [.3, 0, .4], [.6, 0, .4]], dtype=float)
+        follower = SurveyFollower(points)
+        result = follower.tick(1., points[0], math.pi, clear_cloud(), enabled=False)
+        self.assertTrue(result.ready)
         self.assertEqual(result.command, (0., 0., 0.))
+        self.assertEqual(follower.progress, 0.)
+        self.assertFalse(follower.started)
+
+    def test_discontinuous_route_is_rejected(self):
         with self.assertRaisesRegex(ValueError, '中断'):
             SurveyFollower(np.array([[0, 0, .4], [1., 0., .4]]))
 

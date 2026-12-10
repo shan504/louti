@@ -20,7 +20,7 @@ def motion_profile(config, profile):
     result = dict(config)
     if profile == 'replay':
         speed = result.get('replay_max_vx', .30)
-        corridor = result.get('replay_corridor_radius_m', .30)
+        corridor = result.get('replay_corridor_radius_m', .40)
         if type(speed) not in (int, float) or not math.isfinite(speed) or not 0 < speed <= .5:
             raise ValueError('Invalid replay_max_vx')
         result['max_vx'] = float(speed)
