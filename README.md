@@ -69,6 +69,8 @@ ros2 topic echo /louti/gate_status --once
 
 `localization_status` 应为 `ready`；gate 尚无路线时不能启用属于正常情况。确认三维点云和机身方向、上楼时高度变化正确。传感器时钟故障需排除原因后重启建图并重新录路线。
 
+需要 Foxglove 时执行 `bash scripts/foxglove.sh`，再用 `bash scripts/foxglove.sh logs` 查看桥接启动日志。首次会在已有室内镜像上安装官方 `ros-humble-foxglove-bridge`，生成独立 `louti:foxglove` 镜像；下载使用当前 shell 的代理变量，不重新编译 C++ 或重启建图。后续启动复用该镜像。Foxglove 选择 **Foxglove WebSocket**，连接 `ws://机器狗无线IP:8766`；3D 固定坐标系选 `louti_world`，点云选 `/louti/lio/cloud_registered`，轨迹选 `/louti/lio/path`。桥接只提供室内话题查看和连接图，不提供运动指令或服务调用。停止可视化用 `bash scripts/foxglove.sh stop`，建图继续运行。
+
 **2. 遥控示教并记录路线。**
 
 ```bash

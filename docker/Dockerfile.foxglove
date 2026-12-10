@@ -1,0 +1,8 @@
+# Add visualization to the already-built indoor image; no source/C++ rebuild.
+ARG LOUTI_BASE_IMAGE=louti:humble
+FROM ${LOUTI_BASE_IMAGE}
+USER root
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ros-humble-foxglove-bridge \
+    && rm -rf /var/lib/apt/lists/*
+LABEL io.louti.project="shan504/louti" io.louti.component="foxglove"
