@@ -252,7 +252,12 @@ PY
       printf '%s\n' '正在停止旧巡检进程 louti-patrol……'
       docker stop --time 15 "$container"
       mkdir -p "$root/runtime/patrol/logs"
-      docker logs "$container" > "$root/runtime/patrol/logs/container-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
+      log_file="$root/runtime/patrol/logs/container-$(date -u +%Y%m%dT%H%M%S%NZ).log"
+      docker inspect "$container" > "${log_file%.log}.inspect.json"
+      if ! docker logs "$container" > "$log_file" 2>&1; then
+        printf 'WARNING: 旧巡检容器日志备份失败，继续清理已停止容器。错误保存在：%s\n' "$log_file" >&2
+        tail -n 5 "$log_file" >&2
+      fi
       docker rm "$container"
     fi
     if [[ "$action" == shutdown ]] && docker inspect louti-indoor >/dev/null 2>&1; then

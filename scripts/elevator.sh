@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Elevator-LIO uses this indoor project's driver, SCAN interfaces and Go2 gate.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; printf "\n里程计运行命令失败：%s 第 %s 行，退出码 %s。\n" "${BASH_SOURCE[0]}" "$LINENO" "$rc" >&2' ERR
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 image=louti:elevator
 container=louti-indoor
@@ -118,6 +119,10 @@ PY
     printf '%s\n' 'Foxglove: ws://192.168.1.230:8766 | existing Go2 panel | display/fixed frame: louti_ground; follow: off | /louti/visualization/dense_cloud + go2_model'
     ;;
   stop)
+    if ! docker inspect "$container" >/dev/null 2>&1; then
+      printf '%s\n' '旧室内里程计容器已不存在，无需重复停止。'
+      exit 0
+    fi
     owned "$container"
     if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
       bash "$root/scripts/louti" disarm || true
@@ -125,6 +130,8 @@ PY
       if [[ "$(docker inspect -f '{{.State.ExitCode}}' "$container")" == 137 ]]; then
         printf '%s\n' 'Shutdown exceeded 60 seconds; final merged PCD may be incomplete. Per-frame files are retained.' >&2
       fi
+    else
+      printf '旧室内里程计已退出（退出码 %s），正在清理。\n' "$(docker inspect -f '{{.State.ExitCode}}' "$container")"
     fi
     bash "$root/scripts/louti" stop
     ;;

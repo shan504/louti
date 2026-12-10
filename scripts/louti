@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; printf "\n室内命令失败：%s 第 %s 行，退出码 %s。\n" "${BASH_SOURCE[0]}" "$LINENO" "$rc" >&2' ERR
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 image="${LOUTI_IMAGE:-louti:humble}"
 container="louti-indoor"
@@ -256,6 +257,10 @@ case "$command" in
   stop)
     [[ $# == 0 ]] || die 'stop takes no arguments'
     need_docker
+    if ! docker inspect "$container" >/dev/null 2>&1; then
+      printf '%s\n' '室内容器已不存在，无需重复停止。'
+      exit 0
+    fi
     owned_container
     if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
       if ! set_armed false; then
@@ -264,7 +269,14 @@ case "$command" in
       docker stop --time 10 "$container"
     fi
     mkdir -p "$repo_root/runtime/logs"
-    docker logs "$container" > "$repo_root/runtime/logs/container-$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
+    log_file="$repo_root/runtime/logs/container-$(date -u +%Y%m%dT%H%M%S%NZ).log"
+    # Log drivers can fail on an already exited container. Preserve inspection
+    # metadata and expose that failure; it must not prevent ordinary cleanup.
+    docker inspect "$container" > "${log_file%.log}.inspect.json"
+    if ! docker logs "$container" > "$log_file" 2>&1; then
+      printf 'WARNING: 旧室内容器日志备份失败，继续清理已停止容器。错误保存在：%s\n' "$log_file" >&2
+      tail -n 5 "$log_file" >&2
+    fi
     docker rm "$container"
     ;;
   *) usage >&2; die "Unknown command: $command" ;;
