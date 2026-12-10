@@ -249,13 +249,20 @@ def check_recording_gap(dt, distance, profile):
         raise ValueError('恢复间隔内移动超过 15 厘米，不能确认漏采段形状；请保留记录')
 
 
-def load_replay_route(map_object, path=None):
+def load_replay_route(map_object, path=None, *, forward_stairs=False):
     if not path:
         return extract_survey_replay(map_object)
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 100_000_000:
         raise ValueError('新轨迹文件不存在或无效；不会使用旧轨迹')
-    return replay_from_record(map_object, json.loads(path.read_text()))
+    data = json.loads(path.read_text())
+    replay = replay_from_record(map_object, data)
+    # Validate the saved, versioned preparation BEFORE deriving an execution
+    # copy. Never change its cache/schema or legacy, unprepared route behavior.
+    if forward_stairs and data.get('prepared_route') is not None:
+        from .stair_slips import prepare_forward_stairs
+        return prepare_forward_stairs(replay)
+    return replay
 
 
 def check_start(map_object, position, orientation):

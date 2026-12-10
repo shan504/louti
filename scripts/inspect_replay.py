@@ -17,7 +17,7 @@ def main():
     # indices and identity *before* replay.sh stops the existing live session.
     # This loads existing graph data only; extraction does not search or snap it.
     saved = PatrolMap(args.map_directory)
-    replay = load_replay_route(saved, args.route)
+    replay = load_replay_route(saved, args.route, forward_stairs=True)
     if args.route:
         print(f'本次复走使用新录轨迹：{args.route.name}；保存地图不变。', flush=True)
         alignment = json.loads(args.route.read_text()).get('recording_alignment')
@@ -29,6 +29,11 @@ def main():
             report = preparation['report']
             print(f'已校验保存的楼梯优化路线：{report["local_pockets_removed"]} 处局部回摆合并；'
                   f'最大平滑位移 {report["max_smoothing_shift_m"]*100:.1f} 厘米。', flush=True)
+            print(f'楼梯滑退向前整理：{len(replay.stair_slip_repairs)} 处；原始录制文件保留。', flush=True)
+            for edit in replay.stair_slip_repairs:
+                print(f'  保存路线 {edit["start_arc_m"]:.2f}–{edit["end_arc_m"]:.2f} 米：'
+                      f'回退 {edit["retreat_m"]*100:.1f} 厘米、回落 {edit["vertical_drop_m"]*100:.1f} 厘米；'
+                      '改为连接同向上行的重接点。', flush=True)
     print(f'已生成连续复走路线：{replay.length_m:.2f} 米，{len(replay.points)} 个连续路径采样。', flush=True)
     print(f'局部短折返已合并：{replay.small_backtracks_removed} 处；'
           f'整理前 {replay.length_before_cleanup_m:.2f} 米 → 执行 {replay.length_m:.2f} 米。', flush=True)

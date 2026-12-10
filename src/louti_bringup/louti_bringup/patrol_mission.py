@@ -101,7 +101,7 @@ def main(args=None):
                                    max_yaw=self.cfg['max_yaw'], continuous=self.execution_mode == 'replay')
             taught_name = os.environ.get('LOUTI_REPLAY_ROUTE', '')
             taught_path = self.runtime/'taught'/(taught_name+'.json') if taught_name else None
-            self.replay = load_replay_route(self.map, taught_path) if self.execution_mode == 'replay' else None
+            self.replay = load_replay_route(self.map, taught_path, forward_stairs=True) if self.execution_mode == 'replay' else None
             if self.replay is not None:
                 final = self.replay.points[-1]
                 floor = min(self.map.floors, key=lambda value: abs(value['body_z']-final[2]))
@@ -111,6 +111,9 @@ def main(args=None):
                     f'已合并 {self.replay.small_backtracks_removed} 处局部短折返；确认位于原起点后点击开始')
                 if taught_name:
                     self.mission.reason = f'新轨迹 {taught_name}｜'+self.mission.reason
+                if self.replay.stair_slip_repairs:
+                    self.get_logger().info('STAIR_SLIP_PREPARE '+json.dumps(
+                        self.replay.stair_slip_repairs, ensure_ascii=False))
             self.session = None
             self.pose = self.alignment = None
             self.pose_rx = self.alignment_rx = -math.inf
@@ -518,6 +521,8 @@ def main(args=None):
                 route_file.write_text(yaml.safe_dump({'schema': 1, 'frame': 'louti_world',
                     'session_id': self.session, 'map_id': self.map.map_id,
                     'collision_check_enabled': self.collision_check_enabled,
+                    'stair_slip_repairs': (list(self.replay.stair_slip_repairs)
+                                          if self.replay is not None else []),
                     'footprint_radius_m': self.map.footprint_radius_m,
                     'obstacle_inflation_m': (0. if self.execution_mode == 'replay'
                                              else self.map.obstacle_inflation_m),

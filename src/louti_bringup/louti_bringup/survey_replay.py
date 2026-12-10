@@ -22,6 +22,7 @@ class SurveyReplay:
     simplification_tolerance_m: float
     small_backtracks_removed: int = 0
     length_before_cleanup_m: float = 0.
+    stair_slip_repairs: tuple = ()
 
 
 def _forward_local_backtracks(points):

@@ -20,6 +20,7 @@ class PatrolCollisionTests(unittest.TestCase):
             and any(isinstance(k, ast.Constant) and k.value == 'body_waypoints' for k in n.keys))
         for mode, expected in [('replay', .22), ('patrol', .24)]:
             node = SimpleNamespace(session='test', execution_mode=mode, collision_check_enabled=True,
+                replay=None,
                 map=SimpleNamespace(map_id='saved', footprint_radius_m=.22, obstacle_inflation_m=.02))
             route = eval(compile(ast.Expression(route_dict), str(source), 'eval'),
                          {'self':node, 'route_world':np.array([[0., 0., .4], [.3, 0., .4]])})
