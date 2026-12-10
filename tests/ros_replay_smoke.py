@@ -61,6 +61,7 @@ def fixture_config(directory):
 def main():
     require_isolation()  # Before importing ROS or creating any child process.
     import rclpy
+    from rclpy.duration import Duration
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
     from geometry_msgs.msg import Twist
@@ -79,6 +80,7 @@ def main():
                 self.session, self.route_id = str(uuid.uuid4()), None
                 self.enabled, self.inputs, self.advance, self.obstacle = False, True, False, False
                 self.x, self.last_publish = 0., time.monotonic()
+                self.source_delay = 0.
                 self.status, self.commands, self.final_commands = {}, [], []
                 latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
                 self.session_pub = self.create_publisher(String, '/louti/session_id', latched)
@@ -111,7 +113,7 @@ def main():
                 self.execution_pub.publish(Bool(data=self.enabled))
                 if not self.inputs:
                     return
-                stamp = self.get_clock().now().to_msg()
+                stamp = (self.get_clock().now()-Duration(seconds=self.source_delay)).to_msg()
                 body = Odometry()
                 body.header.stamp, body.header.frame_id, body.child_frame_id = stamp, 'louti_world', 'louti_base'
                 body.pose.pose.position.x, body.pose.pose.position.z = self.x, .4
@@ -168,12 +170,13 @@ def main():
                 stream.close()
                 stream = None
 
-        def start_case(name):
+        def start_case(name, source_delay=0.):
             nonlocal child, stream
             stop_child()
             probe.enabled, probe.inputs, probe.advance, probe.obstacle = False, True, False, False
             probe.session, probe.route_id = str(uuid.uuid4()), name
             probe.x, probe.last_publish = 0., time.monotonic()
+            probe.source_delay = source_delay
             probe.status, probe.commands = {}, []
             route = directory / (name+'.yaml')
             route.write_text(yaml.safe_dump({'schema': 1, 'frame': 'louti_world',
@@ -217,7 +220,7 @@ def main():
                 'Follower emitted nonzero command after stop/arrival'
 
         try:
-            start_case('continuous')
+            start_case('continuous', source_delay=.35)
             begin_private_execution()
             probe.advance = True
             spin_until(lambda: probe.status.get('completed') is True, 8., 'Replay did not finish ordered route')
@@ -247,7 +250,7 @@ def main():
             probe.obstacle = False
             require_zero_hold(.6)
             assert probe.status.get('ready') is False, 'Removing an obstacle automatically resumed replay'
-            print('PASS: disabled preparation, continuous private commands, endpoint zero, stale/obstacle latching; no actuator publishers')
+            print('PASS: 350 ms source delay, disabled preparation, continuous private commands, endpoint zero, stale/obstacle latching; no actuator publishers')
         except BaseException:
             for path in paths:
                 print('\n--- '+path.name+' ---\n'+path.read_text(errors='replace')[-18000:], file=sys.stderr)

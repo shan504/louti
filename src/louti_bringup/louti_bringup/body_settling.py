@@ -77,7 +77,8 @@ class BodySettling:
             return self._fail('LIO timestamp reset or out-of-order sample')
         self.last_age = ros_now - stamp
         if not -self.max_future <= self.last_age <= self.max_age:
-            return self._reject('LIO odometry clock is stale or in the future')
+            return self._reject(f'LIO odometry clock is stale or in the future; '
+                                f'age={self.last_age:.3f}s, limit={self.max_age:.3f}s')
         if not clock_ready:
             return self._reject('Waiting for a fresh valid sensor clock')
         if self.last_receipt is not None:
@@ -105,7 +106,9 @@ class BodySettling:
             return self._reject('Sensor clock is invalid or its heartbeat is stale')
         age = ros_now - self.last_stamp
         if not -self.max_future <= age <= self.max_age:
-            return self._reject('LIO odometry source became stale or future')
+            return self._reject(f'LIO odometry source became stale or future; '
+                                f'age={age:.3f}s, limit={self.max_age:.3f}s')
         if not 0 <= mono_now - self.last_receipt <= self.max_age:
-            return self._reject('LIO odometry stream timed out')
+            return self._reject(f'LIO odometry stream timed out; '
+                                f'receipt_age={mono_now-self.last_receipt:.3f}s, limit={self.max_age:.3f}s')
         return self.ready

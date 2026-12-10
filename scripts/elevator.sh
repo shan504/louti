@@ -72,7 +72,7 @@ case "$1" in
       --mount "type=bind,src=$run/logs,dst=/opt/louti_elevator/src/lio/temp" \
       --mount "type=bind,src=$root/docker/elevator-entrypoint.sh,dst=/usr/local/bin/louti-entrypoint,readonly" \
       --entrypoint /bin/bash "$image" /usr/local/bin/louti-entrypoint \
-      ros2 launch /project-code/src/louti_bringup/launch/elevator.launch.py
+      ros2 launch /project-code/src/louti_bringup/launch/elevator.launch.py "runtime_profile:=$runtime_profile"
     if [[ "$runtime_profile" == replay ]]; then
       printf 'Elevator-LIO replay started DISARMED: 10 Hz, no PCD/map recording. Session: %s\n' "$run"
     else

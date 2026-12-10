@@ -18,6 +18,7 @@ import numpy as np
 import yaml
 
 from .configuration import robot_config
+from .sensor_timing import sensor_timing, odometry_problem
 from .geometry import transform, matrix_quaternion
 from .patrol_map import PatrolMap
 from .patrol_mission_core import ACTIVE, CommandFeedback, Goal, Mission, angle, path_distance
@@ -89,6 +90,7 @@ def main(args=None):
             self.config_file = self.declare_parameter('config_file', options.config).value
             self.cfg = robot_config(self.config_file)
             self.execution_mode = options.execution_mode
+            self.timing = sensor_timing(self.execution_mode)
             self.runtime = Path(self.declare_parameter('runtime_dir', options.runtime_dir).value)
             self.queue_directory = self.runtime/'queues'/self.map.map_id
             self.queue_directory.mkdir(parents=True, exist_ok=True)
@@ -161,7 +163,8 @@ def main(args=None):
             self.get_logger().info(self.mission.reason if self.replay is not None else
                                    '已加载巡检地图；添加目标不会运动，必须明确点击 start。')
 
-        def source_fresh(self, stamp, maximum=.3):
+        def source_fresh(self, stamp, maximum=None):
+            maximum = self.timing.odom if maximum is None else maximum
             value = stamp.sec+stamp.nanosec*1e-9
             age = self.get_clock().now().nanoseconds*1e-9-value
             return value > 0 and -.1 <= age <= maximum
@@ -274,13 +277,35 @@ def main(args=None):
             status = self.map_status
             return (self.pose is not None and self.alignment is not None and self.session
                     and self.map_valid and self.body_valid
-                    and 0 <= now-self.pose_rx <= .3
-                    and -.1 <= self.get_clock().now().nanoseconds*1e-9-self.pose_stamp <= .3
+                    and 0 <= now-self.pose_rx <= self.timing.odom
+                    and -.1 <= self.get_clock().now().nanoseconds*1e-9-self.pose_stamp <= self.timing.odom
                     and 0 <= now-self.alignment_rx <= .5
                     and 0 <= now-self.map_valid_rx <= .5 and 0 <= now-self.body_valid_rx <= .5
                     and 0 <= now-self.map_status_rx <= .5
                     and status.get('map_id') == self.map.map_id
                     and status.get('session_id') == self.session)
+
+        def health_reason(self, now):
+            if self.pose is None or not self.session:
+                return '尚未收到当前会话机身位姿'
+            problem = odometry_problem(self.get_clock().now().nanoseconds*1e-9-self.pose_stamp,
+                                       now-self.pose_rx, self.timing.odom)
+            if problem:
+                return problem
+            if not self.body_valid or not 0 <= now-self.body_valid_rx <= .5:
+                detail = self.body_status if 0 <= now-self.body_status_rx <= .5 else ''
+                return '实时里程计无效：'+(detail if detail and detail != 'ready' else '等待上游有效位姿确认')
+            if not self.map_valid or not 0 <= now-self.map_valid_rx <= .5:
+                detail = str(self.map_status.get('reason', ''))
+                return '地图定位未通过当前确认：'+(detail if detail != 'ready' else '等待有效状态')
+            if not 0 <= now-self.map_status_rx <= .5:
+                return '地图定位状态心跳中断'
+            if (self.map_status.get('map_id') != self.map.map_id or
+                    self.map_status.get('session_id') != self.session):
+                return '地图定位会话或地图标识不匹配'
+            if self.alignment is None or not 0 <= now-self.alignment_rx <= .5:
+                return '地图坐标变换心跳中断'
+            return '定位输入状态未通过；等待一致的有效状态'
 
         def on_goal(self, msg):
             try:
@@ -328,8 +353,8 @@ def main(args=None):
             elif not self.body_valid or not 0 <= now-self.body_valid_rx <= .5:
                 blockers.append('实时机身位姿不可用；上游里程计状态：'+upstream_reason if upstream_reason else
                     '实时雷达里程计尚未就绪，请保持机器狗静止等待初始化')
-            elif (not 0 <= now-self.pose_rx <= .3
-                    or not -.1 <= self.get_clock().now().nanoseconds*1e-9-self.pose_stamp <= .3):
+            elif (not 0 <= now-self.pose_rx <= self.timing.odom
+                    or not -.1 <= self.get_clock().now().nanoseconds*1e-9-self.pose_stamp <= self.timing.odom):
                 blockers.append('实时位姿数据已过期，当前不能启动运动')
             status = self.map_status
             if not 0 <= now-self.map_status_rx <= .5:
@@ -433,7 +458,10 @@ def main(args=None):
         def prepare(self, now):
             resume, requested = self.pending_start
             if not self.healthy(now):
-                raise ValueError('准备路线期间定位失效')
+                # Still disarmed: preserve this explicit start request only
+                # within its original preflight deadline, never during motion.
+                self.mission.reason = '启动前等待：'+self.health_reason(now)
+                return
             if self.scan_process is not None and self.scan_process.poll() is None:
                 return
             if not self.map_status.get('locked') or now-requested < .25:
@@ -579,16 +607,25 @@ def main(args=None):
                     else:
                         self.prepare(now)
                 route_valid, route_reason = False, self.mission.reason
-                healthy = bool(self.healthy(now) and self.ownership_valid())
+                ownership = self.ownership_valid()
+                healthy = bool(self.healthy(now) and ownership)
                 if self.mission.phase in ('ready', 'running', 'aligning'):
                     route_valid, route_reason = self.mission.check_route(
                         self.pose[:3, 3] if self.pose is not None else [math.nan]*3,
                         self.session, self.alignment)
                     generation = self.map_status.get('alignment_generation', self.map_status.get('generation'))
-                    route_valid = bool(route_valid and healthy and self.map_status.get('locked')
-                                       and generation == self.lock_generation)
+                    route_geometry_valid = route_valid
+                    lock_valid = bool(self.map_status.get('locked') and generation == self.lock_generation)
+                    if route_geometry_valid:
+                        if not ownership:
+                            route_reason = '巡检控制话题发布者冲突'
+                        elif not healthy:
+                            route_reason = self.health_reason(now)
+                        elif not lock_valid:
+                            route_reason = '地图定位锁定或版本失效'
+                    route_valid = bool(route_geometry_valid and healthy and lock_valid)
                     if not route_valid and self.mission.phase != 'ready':
-                        self.fail(route_reason if not healthy else '地图定位锁定或版本失效')
+                        self.fail(route_reason)
                 scan_required = self.mission.path is not None and len(self.mission.path) > 1
                 scan_ready = (not scan_required or (self.scan_process is not None
                     and self.scan_process.poll() is None and now-self.scan_rx <= .2
@@ -598,11 +635,15 @@ def main(args=None):
                 if self.execution_mode == 'replay' and self.mission.phase in ('running', 'aligning') and not replay_ready:
                     self.fail('连续轨迹跟随停止：'+replay_reason)
                 if self.mission.phase == 'ready':
-                    if not route_valid:
-                        self.fail('启动前地图定位或路线已失效')
-                    elif now > self.arm_deadline:
-                        self.fail(('连续轨迹跟随预检超时：'+replay_reason) if not replay_ready else
+                    if now > self.arm_deadline:
+                        self.fail(('启动预检超时：'+route_reason) if not route_valid else
+                                  ('连续轨迹跟随预检超时：'+replay_reason) if not replay_ready else
                                   '运动门控预检超时：'+str(self.gate_status.get('blocking', '未知原因')))
+                    elif not route_valid:
+                        if route_geometry_valid and lock_valid and ownership and not self.arm_attempted:
+                            self.mission.reason = '启动前等待：'+route_reason
+                        else:
+                            self.fail('启动前检查未通过：'+route_reason)
                     elif self.execution_mode == 'replay' and not replay_ready and self.arm_attempted:
                         self.fail('启用运动前连续轨迹跟随失效：'+replay_reason)
                     elif self.arm_future is None and not self.arm_attempted and scan_ready:
@@ -691,6 +732,7 @@ def main(args=None):
                        self.feedback.error or (self.mission.reason if self.mission.active else
                        ('；'.join(blockers[:2]) if blockers else self.mission.reason)))
             state.update(localization_valid=bool(self.healthy(now)),
+                         odom_timeout_sec=self.timing.odom,
                          execution_mode=self.execution_mode,
                          replay_length_m=self.replay.length_m if self.replay is not None else None,
                          replay_ready=self.replay_ready(now)[0] if self.replay is not None else None,

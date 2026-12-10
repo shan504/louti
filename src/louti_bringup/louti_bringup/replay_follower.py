@@ -14,6 +14,7 @@ import numpy as np
 import yaml
 
 from .configuration import robot_config, patrol_collision_radius
+from .sensor_timing import sensor_timing, odometry_problem
 from .patrol_localization import cloud_header
 from .survey_follower import ObstacleCloud, SurveyFollower
 
@@ -51,6 +52,7 @@ def main(args=None):
             or not isinstance(route.get('session_id'), str) or not route['session_id']):
         raise ValueError('回放路线必须属于明确的当前 LIO 会话')
     cfg = robot_config(options.config)
+    timing = sensor_timing('replay')
     radius = patrol_collision_radius(route)
     physical_radius = float(route.get('footprint_radius_m', .22))
     core = SurveyFollower(route['body_waypoints'], max_speed=cfg['max_vx'], max_yaw=cfg['max_yaw'],
@@ -106,7 +108,7 @@ def main(args=None):
             p, q = msg.pose.pose.position, msg.pose.pose.orientation
             values = np.array([p.x, p.y, p.z, q.x, q.y, q.z, q.w], dtype=float)
             if (msg.header.frame_id != 'louti_world' or not np.isfinite(values).all()
-                    or abs(np.linalg.norm(values[3:])-1.) > .02 or not -.1 <= self.ros_now()-stamp <= .3):
+                    or abs(np.linalg.norm(values[3:])-1.) > .02 or not -.1 <= self.ros_now()-stamp <= timing.odom):
                 self.pose = None
                 return
             self.pose = values[:3].copy()
@@ -121,7 +123,7 @@ def main(args=None):
                 stamp = cloud_header(raw)
                 if stamp <= self.cloud_stamp:
                     return
-                if not -.1 <= self.ros_now()-stamp <= .5:
+                if not -.1 <= self.ros_now()-stamp <= timing.cloud:
                     raise ValueError('实时点云源时间已过期或超前')
                 self.cloud_stamp, self.cloud_rx = stamp, time.monotonic()
                 self.pending = (raw, stamp, self.cloud_rx)
@@ -150,15 +152,17 @@ def main(args=None):
                 reason = None
                 if self.session != route['session_id']:
                     reason = '等待匹配的当前 LIO 会话；旧路线不可使用'
-                elif self.pose is None or not 0 <= now-self.pose_rx <= .3 or not -.1 <= ros_now-self.pose_stamp <= .3:
-                    reason = '实时机身定位已过期或尚未收到'
+                elif self.pose is None:
+                    reason = '尚未收到有效实时机身定位'
+                elif odometry_problem(ros_now-self.pose_stamp, now-self.pose_rx, timing.odom):
+                    reason = odometry_problem(ros_now-self.pose_stamp, now-self.pose_rx, timing.odom)
                 elif self.enabled and not 0 <= now-self.enabled_rx <= .25:
                     reason = '执行许可心跳已过期'
-                elif (self.obstacles is None or self.cloud_error or not 0 <= now-self.cloud_rx <= .5
-                      or not -.1 <= ros_now-self.cloud_stamp <= .5
-                      or not 0 <= now-self.processed_rx <= .5
-                      or not -.1 <= ros_now-self.processed_stamp <= .5
-                      or not 0 <= now-self.processed_at <= .5):
+                elif (self.obstacles is None or self.cloud_error or not 0 <= now-self.cloud_rx <= timing.cloud
+                      or not -.1 <= ros_now-self.cloud_stamp <= timing.cloud
+                      or not 0 <= now-self.processed_rx <= timing.cloud
+                      or not -.1 <= ros_now-self.processed_stamp <= timing.cloud
+                      or not 0 <= now-self.processed_at <= timing.cloud):
                     reason = self.cloud_error or '实时障碍检查已过期'
                 enabled = self.enabled and 0 <= now-self.enabled_rx <= .25
                 result = core.tick(now, self.pose if self.pose is not None else [math.nan]*3,
@@ -172,7 +176,9 @@ def main(args=None):
                              'ready': result.ready, 'reason': result.reason, 'progress_m': result.progress_m,
                              'total_m': result.total_m, 'completed': result.completed,
                              'source_cloud_age_sec': ros_now-self.processed_stamp if self.processed_stamp else None,
-                             'obstacle_margin_m': core.radius-physical_radius}
+                             'obstacle_margin_m': core.radius-physical_radius,
+                             'source_odom_age_sec': ros_now-self.pose_stamp if self.pose_stamp else None,
+                             'odom_timeout_sec': timing.odom, 'cloud_timeout_sec': timing.cloud}
                     self.status_pub.publish(String(data=json.dumps(state, ensure_ascii=False, allow_nan=False)))
                     self.last_status = now
             except Exception as exc:

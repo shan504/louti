@@ -47,7 +47,8 @@ class BodyAdapter(Node):
         self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud, qos_profile_sensor_data)
         self.create_subscription(Bool, '/louti/sensor_clock_valid', self.clock, 10)
         self.create_timer(.1, self.health)
-        self.get_logger().info('BODY_STARTUP_SETTLING enabled: wait for consecutive fresh LIO; source age limit unchanged')
+        self.last_health_reason = ''
+        self.get_logger().info(f'BODY_STARTUP_SETTLING enabled; odometry source/receipt age limit={self.timeout:.3f}s; source timestamps unchanged')
 
     def fail(self, reason):
         if self.fault is None:
@@ -149,8 +150,13 @@ class BodyAdapter(Node):
         if self.settling.fault:
             self.fail(self.settling.fault)
         valid = valid and not self.fault
+        reason = self.fault or ('ready' if valid else self.settling.reason)
+        if reason != self.last_health_reason:
+            if self.settling.ever_ready and not valid:
+                self.get_logger().warning(reason)
+            self.last_health_reason = reason
         self.valid_pub.publish(Bool(data=bool(valid)))
-        self.status_pub.publish(String(data=self.fault or ('ready' if valid else self.settling.reason)))
+        self.status_pub.publish(String(data=reason))
 
 
 def main(args=None):

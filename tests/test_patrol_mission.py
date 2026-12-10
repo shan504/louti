@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
 from louti_bringup.patrol_mission_core import CommandFeedback, Goal, Mission
 from louti_bringup.patrol_mission import plan_saved_route, prepare_saved_replay
+from louti_bringup.sensor_timing import sensor_timing, odometry_problem
 
 
 def node_method(name, namespace):
@@ -318,7 +319,7 @@ class MissionTests(unittest.TestCase):
         self.assertFalse(node.map_valid)
 
     def test_source_age_expires_before_fresh_receipt_window(self):
-        node = SimpleNamespace(pose=np.eye(4), alignment=np.eye(4), session='s', map_valid=True,
+        node = SimpleNamespace(timing=sensor_timing(), pose=np.eye(4), alignment=np.eye(4), session='s', map_valid=True,
             body_valid=True, pose_rx=10., pose_stamp=100., alignment_rx=10., map_valid_rx=10.,
             body_valid_rx=10., map_status_rx=10., map=SimpleNamespace(map_id='map-A'),
             map_status={'map_id': 'map-A', 'session_id': 's'},
@@ -342,7 +343,7 @@ class MissionTests(unittest.TestCase):
     def test_missing_localization_reports_specific_position_seed_instruction(self):
         mission = Mission('map-A')
         mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
-        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+        node = SimpleNamespace(timing=sensor_timing(), mission=mission, arm_future=None, armed=False, armed_rx=10.,
             body_status='', body_status_rx=-math.inf,
             pose=np.eye(4), session='s', body_valid=True, body_valid_rx=10., pose_rx=10.,
             pose_stamp=100., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
@@ -359,7 +360,7 @@ class MissionTests(unittest.TestCase):
     def test_saved_start_waits_for_body_pose_without_requesting_manual_seed(self):
         mission = Mission('map-A')
         mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
-        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+        node = SimpleNamespace(timing=sensor_timing(), mission=mission, arm_future=None, armed=False, armed_rx=10.,
             body_status='', body_status_rx=-math.inf,
             pose=None, session='s', body_valid=False, body_valid_rx=0., pose_rx=0.,
             pose_stamp=0., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
@@ -378,7 +379,7 @@ class MissionTests(unittest.TestCase):
     def test_fresh_upstream_fault_is_in_start_rejection_but_stale_fault_is_not_current(self):
         mission = Mission('map-A')
         mission.add('map-A', {'floor_id':'floor_1', 'position':[0., 0., .4], 'yaw':0.})
-        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+        node = SimpleNamespace(timing=sensor_timing(), mission=mission, arm_future=None, armed=False, armed_rx=10.,
             body_status='FAST-LIO odometry stream or source timed out', body_status_rx=9.8,
             pose=None, session='s', body_valid=False, body_valid_rx=10., pose_rx=0., pose_stamp=0.,
             map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
@@ -415,7 +416,7 @@ class MissionTests(unittest.TestCase):
     def test_seed_rejection_reports_latest_error_in_manual_and_saved_start_modes(self):
         mission = Mission('map-A')
         mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
-        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+        node = SimpleNamespace(timing=sensor_timing(), mission=mission, arm_future=None, armed=False, armed_rx=10.,
             body_status='', body_status_rx=-math.inf,
             pose=np.eye(4), session='s', body_valid=True, body_valid_rx=10., pose_rx=10.,
             pose_stamp=100., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,

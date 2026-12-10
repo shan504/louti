@@ -91,18 +91,19 @@ class SeedReceipt:
 
 def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
                       cloud_age, odom_age, registration_running, last_match=None,
-                      initial_pose_mode='manual', initial_pose_source='manual'):
+                      initial_pose_mode='manual', initial_pose_source='manual',
+                      odom_timeout=.30, cloud_timeout=.55):
     """Expose which input is missing instead of a silent false validity flag."""
     waiting = []
     if tracker.session is None:
         waiting.append('session')
-    if not body_present or not -.10 <= odom_age <= .30:
+    if not body_present or not -.10 <= odom_age <= odom_timeout:
         waiting.append('body_odometry')
     if not live_valid:
         waiting.append('live_localization')
     if tracker.seed is None:
         waiting.append('initial_pose')
-    if not -.10 <= cloud_age <= .55:
+    if not -.10 <= cloud_age <= cloud_timeout:
         waiting.append('lidar_cloud')
     detail = tracker.reason
     audit_stale = tracker.matrix is not None and not 0 <= now-tracker.accepted_at <= 1.8
@@ -273,11 +274,11 @@ class SavedStartSeeder:
         if session is not None:
             self.manual_sessions.add(session)
 
-    def maybe_seed(self, tracker, receipt, now, *, world_body, live_valid, odom_age):
+    def maybe_seed(self, tracker, receipt, now, *, world_body, live_valid, odom_age, odom_timeout=.30):
         session = tracker.session
         if (self.mode != 'saved-start' or session is None or session in self.attempted_sessions
                 or session in self.manual_sessions or tracker.seed is not None or tracker.locked
-                or world_body is None or not live_valid or not -.10 <= odom_age <= .30):
+                or world_body is None or not live_valid or not -.10 <= odom_age <= odom_timeout):
             return None
         # Mark the session before validation too: malformed metadata must not
         # repeatedly reset state or drown diagnostics in automatic retry logs.
@@ -494,9 +495,9 @@ class AlignmentTracker:
         self.valid, self.accepted_at, self.reason = True, now, 'ready'
         return True
 
-    def current(self, now, *, cloud_age, odom_age, live_valid):
+    def current(self, now, *, cloud_age, odom_age, live_valid, odom_timeout=.30, cloud_timeout=.55):
         fresh = (live_valid and 0 <= now-self.accepted_at <= 1.8
-                 and -.10 <= cloud_age <= .55 and -.10 <= odom_age <= .30)
+                 and -.10 <= cloud_age <= cloud_timeout and -.10 <= odom_age <= odom_timeout)
         if self.valid and not fresh:
             self.valid = False
             self.confirmations.clear()
@@ -518,16 +519,19 @@ def main(args=None):
     from display_core import decode_cloud
     from .patrol_map import PatrolMap
     from .configuration import robot_config
+    from .sensor_timing import sensor_timing
     import yaml
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--map', required=True)
     parser.add_argument('--config', default='/project-config/local/robot.yaml')
+    parser.add_argument('--runtime-profile', choices=('patrol', 'replay'), default='patrol')
     parser.add_argument('--initial-pose-mode', choices=('manual', 'saved-start'), default='manual',
                         help='saved-start assumes placement at the selected map\'s recorded start; ICP still verifies')
     options, ros_args = parser.parse_known_args(args)
     archive = PatrolMap(Path(options.map))
     cfg = robot_config(options.config)
+    timing = sensor_timing(options.runtime_profile)
     mapping = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
     validate_calibration(archive.metadata,
         imu_from_lidar(mapping['extrinsic_T'], mapping['extrinsic_R']),
@@ -621,7 +625,7 @@ def main(args=None):
                 if msg.header.frame_id != MAP_FRAME:
                     raise ValueError('Initial pose must be converted to louti_map body coordinates')
                 if (self.tracker.session is None or self.body is None or not self.live_valid
-                        or not -.1 <= self.ros_seconds()-self.body_stamp <= .3):
+                        or not -.1 <= self.ros_seconds()-self.body_stamp <= timing.odom):
                     raise ValueError('Wait for fresh live LIO before setting initial pose')
                 p, q = msg.pose.pose.position, msg.pose.pose.orientation
                 seed, floor = seed_alignment(transform([p.x, p.y, p.z], [q.x, q.y, q.z, q.w]),
@@ -639,7 +643,7 @@ def main(args=None):
             now, ros_now = time.monotonic(), self.ros_seconds()
             floor = self.saved_start.maybe_seed(self.tracker, self.seed_receipt, now,
                 world_body=self.body, live_valid=self.live_valid and now-self.live_valid_rx < .5,
-                odom_age=ros_now-self.body_stamp)
+                odom_age=ros_now-self.body_stamp, odom_timeout=timing.odom)
             if floor is not None:
                 self.selected_floor, self.initial_pose_source = floor, 'saved_start'
                 self.pending, self.latest_match = None, None
@@ -665,9 +669,9 @@ def main(args=None):
                 try:
                     cloud = deserialize_message(raw, PointCloud2)
                     source_stamp = self.seconds(cloud.header.stamp)
-                    if cloud.header.frame_id != WORLD_FRAME or not -.10 <= ros_now-source_stamp <= .55:
+                    if cloud.header.frame_id != WORLD_FRAME or not -.10 <= ros_now-source_stamp <= timing.map_cloud:
                         raise ValueError('Current scan is stale or has an unexpected frame')
-                    if not -.10 <= ros_now-self.body_stamp <= .30:
+                    if not -.10 <= ros_now-self.body_stamp <= timing.odom:
                         raise ValueError('Current body odometry is stale')
                     points = decode_cloud(cloud)
                     guess = self.tracker.matrix if self.tracker.matrix is not None else self.tracker.seed
@@ -680,13 +684,15 @@ def main(args=None):
                     self.tracker.reason = str(exc)
             live = self.live_valid and now-self.live_valid_rx < .5
             cloud_age, odom_age = ros_now-self.cloud_stamp, ros_now-self.body_stamp
-            valid = self.tracker.current(now, cloud_age=cloud_age, odom_age=odom_age, live_valid=live)
+            valid = self.tracker.current(now, cloud_age=cloud_age, odom_age=odom_age, live_valid=live,
+                                         odom_timeout=timing.odom, cloud_timeout=timing.map_cloud)
             self.valid_pub.publish(Bool(data=valid))
             feedback = operator_feedback(self.tracker, self.seed_receipt, now,
                 valid=valid, body_present=self.body is not None, live_valid=live,
                 cloud_age=cloud_age, odom_age=odom_age,
                 registration_running=self.future is not None, last_match=self.latest_match,
-                initial_pose_mode=options.initial_pose_mode, initial_pose_source=self.initial_pose_source)
+                initial_pose_mode=options.initial_pose_mode, initial_pose_source=self.initial_pose_source,
+                odom_timeout=timing.odom, cloud_timeout=timing.map_cloud)
             match = self.latest_match
             def finite(value):
                 return float(value) if value is not None and math.isfinite(value) else None
@@ -696,6 +702,7 @@ def main(args=None):
                 'alignment_generation': self.tracker.generation, 'seed_floor': self.selected_floor,
                 'generation': self.tracker.generation,
                 'cloud_age_sec': finite(cloud_age), 'odom_age_sec': finite(odom_age),
+                'odom_timeout_sec': timing.odom, 'cloud_timeout_sec': timing.map_cloud,
                 'registration_age_sec': finite(now-self.tracker.accepted_at),
                 'method': 'seeded full-SE3 trimmed ICP',
                 'calibration_verified': True,

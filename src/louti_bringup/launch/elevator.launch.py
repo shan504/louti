@@ -10,6 +10,7 @@ from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from louti_bringup.configuration import robot_config
+from louti_bringup.sensor_timing import sensor_timing
 
 
 def driver_frequency(runtime_path):
@@ -23,6 +24,7 @@ def driver_frequency(runtime_path):
 
 def setup(context):
     cfg = robot_config(LaunchConfiguration('config_file').perform(context))
+    timing = sensor_timing(LaunchConfiguration('runtime_profile').perform(context))
     mapping = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
     mount = __import__('json').loads(Path(cfg['body_from_lidar_file']).read_text())
     frame = mount.get('child', mount.get('child_frame_id', '')).lstrip('/')
@@ -45,12 +47,14 @@ def setup(context):
         remappings=[('/tf', '/louti/tf'), ('/tf_static', '/louti/tf_static'),
                     ('~/path_topic_name', '/louti/lio/path')])
     adapter = Node(package='louti_bringup', executable='body_adapter', output='screen', parameters=[{
+        'odom_timeout_sec': timing.odom,
         'body_from_lidar_file': cfg['body_from_lidar_file'],
         'imu_from_lidar_translation': [float(v) for v in mapping['extrinsic_T']],
         'imu_from_lidar_rotation': [float(v) for v in mapping['extrinsic_R']],
     }])
     gate = Node(package='louti_bringup', executable='control_gate', output='screen', parameters=[{
-        key: cfg[key] for key in ('max_vx', 'max_vy', 'max_yaw')
+        **{key: cfg[key] for key in ('max_vx', 'max_vy', 'max_yaw')},
+        'odom_timeout_sec': timing.odom, 'cloud_timeout_sec': timing.cloud,
     }])
     nodes = [driver, clock, lio, adapter, gate]
     handlers = [RegisterEventHandler(OnProcessExit(target_action=node,
@@ -61,5 +65,6 @@ def setup(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('config_file', default_value='/project-config/local/robot.yaml'),
+        DeclareLaunchArgument('runtime_profile', default_value='mapping'),
         OpaqueFunction(function=setup),
     ])
