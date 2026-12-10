@@ -9,10 +9,10 @@ import subprocess
 import sys
 import time
 
-from louti_bringup.geometry import matrix_quaternion, transform
+from louti_bringup.geometry import transform
 from louti_bringup.patrol_map import PatrolMap
 from louti_bringup.patrol_localization import checked_transform
-from louti_bringup.taught_route import TeachingRoute, recording_blocker
+from louti_bringup.taught_route import TeachingRoute, TeachingCapture, TeachingJournal
 
 
 def main():
@@ -30,7 +30,9 @@ def main():
     if destination.exists():
         raise ValueError('轨迹名称已经存在，请换一个名称；旧轨迹不会覆盖')
     archive = PatrolMap(opts.map)
-    recorder = TeachingRoute(archive)
+    journal = TeachingJournal(destination, archive.map_id)
+    recorder = TeachingRoute(archive, journal=journal)
+    capture = TeachingCapture(recorder)
     rclpy.init()
     node = Node('louti_manual_teaching_recorder')
     state = dict(session=None, body=None, body_rx=-math.inf, body_stamp=0.,
@@ -73,9 +75,12 @@ def main():
     # follower, arm client or velocity publisher is started in this container.
     localizer = subprocess.Popen([sys.executable, '-m', 'louti_bringup.patrol_localization',
         '--map', opts.map, '--initial-pose-mode', 'saved-start', '--runtime-profile', 'replay'])
-    last_print, started, warmup = -math.inf, time.monotonic(), None
+    last_print, started, journal_stamp = -math.inf, time.monotonic(), None
+    last_recovered = 0
+    saved = False
     print('仅遥控录制，不发送自主运动指令。保持原地图起点和朝向，等待“录制已开始”再推摇杆。', flush=True)
-    print('到终点先用遥控停稳，再输入 q 回车保存；Ctrl+C 取消，不会保存为可复走轨迹。', flush=True)
+    print('到终点先用遥控停稳，再输入 q 回车保存；Ctrl+C 结束并保留采集记录，不生成可复走轨迹。', flush=True)
+    print(f'实时采集记录：{journal.path}（每帧写入，未确认数据不作为执行路线）。', flush=True)
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.02)
@@ -83,25 +88,24 @@ def main():
             ros_now = node.get_clock().now().nanoseconds*1e-9
             if localizer.poll() is not None:
                 raise ValueError(f'地图定位进程退出：{localizer.returncode}')
-            reason = recording_blocker(state, archive.map_id, now, ros_now)
-            if reason:
-                warmup = None
-                if recorder.positions:
-                    recorder.fail(reason+'；录制中止，未生成可复走文件，请用遥控停车')
-                if now-started > 90.:
-                    raise ValueError('等待初始化超过 90 秒：'+reason)
-            else:
-                if warmup is None:
-                    warmup = now
-                if recorder.stamps and state['body_stamp'] < recorder.stamps[-1]:
-                    recorder.fail('机身位姿源时间倒退，取消录制')
-                if now-warmup >= 1. and (not recorder.stamps or state['body_stamp'] > recorder.stamps[-1]):
-                    pose = state['alignment'] @ state['body']
-                    recorder.append(pose[:3,3], matrix_quaternion(pose[:3,:3]), state['body_stamp'], state['session'])
-                    if len(recorder.positions) == 1:
-                        print('录制已开始：现在用遥控器走新路线，沿途自动连续采样，无需点位。', flush=True)
+            if state['body'] is not None and journal_stamp != state['body_stamp']:
+                journal.write(kind='raw', source_stamp=state['body_stamp'], session_id=state['session'],
+                    world_body=state['body'].tolist(), live_valid=state['live'],
+                    map_valid=bool(state['status'].get('valid')), reason=state['status'].get('reason'),
+                    map_from_world=state['alignment'].tolist() if state['alignment'] is not None else None)
+                journal_stamp = state['body_stamp']
+            before = len(recorder.positions)
+            label = capture.step(state, now, ros_now)
+            if before == 0 and recorder.positions:
+                print('录制已开始：现在用遥控器走新路线，沿途自动连续采样，无需点位。', flush=True)
+            if not recorder.positions and now-started > 90.:
+                raise ValueError('等待初始化超过 90 秒：'+label)
+            if capture.recovered_frames != last_recovered:
+                count = capture.recovered_frames-last_recovered
+                journal.write(kind='reconfirmed', accepted_buffered_frames=count)
+                print(f'地图确认已恢复，已校验并接回暂存的 {count} 帧，继续录制。', flush=True)
+                last_recovered = capture.recovered_frames
             if now-last_print >= 1.:
-                label = f'录制中｜{len(recorder.positions)} 帧｜累计 {recorder.length:.1f} 米' if recorder.positions else '等待｜'+(reason or '定位稳定确认中')
                 print(time.strftime('[%H:%M:%S] ')+label, flush=True)
                 last_print = now
             if select.select([sys.stdin], [], [], 0)[0]:
@@ -109,26 +113,43 @@ def main():
                 if command == '':
                     raise ValueError('输入终端已断开，取消录制')
                 if command.strip().lower() == 'q':
-                    replay = recorder.save(destination)
+                    if capture.pending_since is not None:
+                        print('暂存段仍在等待地图确认，请遥控停稳，确认恢复后再输入 q 保存。', flush=True)
+                        continue
+                    replay = capture.save(destination)
+                    saved = True
+                    journal.write(kind='saved', destination=destination.name, length_m=replay.length_m)
                     print(f'新轨迹已保存：{destination.name}｜执行长度 {replay.length_m:.2f} 米｜合并短折返 {replay.small_backtracks_removed} 处。原地图未修改。', flush=True)
                     return
+        raise RuntimeError('ROS 上下文已关闭，结束录制并保留采集记录')
+    except BaseException as exc:
+        journal.write(kind='interrupted', reason=str(exc), accepted_frames=len(recorder.positions),
+                      buffered_frames=len(capture.pending))
+        raise
     finally:
-        localizer.terminate()
         try:
-            localizer.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            localizer.kill()
-            localizer.wait()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+            localizer.terminate()
+            try:
+                localizer.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                localizer.kill()
+                localizer.wait()
+        finally:
+            try:
+                node.destroy_node()
+                if rclpy.ok():
+                    rclpy.shutdown()
+            finally:
+                journal.close()
+                if not saved:
+                    print(f'采集记录已保留：{journal.path}；尚未生成完整可复走路线。', flush=True)
 
 
 if __name__ == '__main__':
     try:
         main()
     except KeyboardInterrupt:
-        print('录制已取消，未保存可复走轨迹；机器狗仍由遥控器控制。', flush=True)
+        print('录制已结束，采集记录保留；机器狗仍由遥控器控制。', flush=True)
         sys.exit(130)
     except Exception as exc:
         print('录制失败：'+str(exc), file=sys.stderr, flush=True)

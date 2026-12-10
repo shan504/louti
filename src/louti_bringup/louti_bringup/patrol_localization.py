@@ -505,6 +505,32 @@ class AlignmentTracker:
         return bool(self.valid and self.matrix is not None and fresh)
 
 
+def spin_and_cleanup_localizer(node, ros, invalid_message):
+    """ROS signal shutdown may invalidate context before spin wakes up."""
+    try:
+        try:
+            ros.spin(node)
+        except KeyboardInterrupt:
+            pass
+        except Exception:
+            # Do not hide real runtime failures while ROS is still alive.
+            if ros.ok():
+                raise
+    finally:
+        try:
+            if ros.ok():
+                try:
+                    node.valid_pub.publish(invalid_message)
+                except Exception:
+                    if ros.ok():
+                        raise
+        finally:
+            node.worker.shutdown(wait=False, cancel_futures=True)
+            node.destroy_node()
+            if ros.ok():
+                ros.shutdown()
+
+
 def main(args=None):
     """Read-only map localization; this node has no velocity/arm publisher."""
     import rclpy
@@ -733,16 +759,7 @@ def main(args=None):
                 self.tf_pub.publish(TFMessage(transforms=[message]))
 
     node = Localizer()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.valid_pub.publish(Bool(data=False))
-        node.worker.shutdown(wait=False, cancel_futures=True)
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    spin_and_cleanup_localizer(node, rclpy, Bool(data=False))
 
 
 if __name__ == '__main__':

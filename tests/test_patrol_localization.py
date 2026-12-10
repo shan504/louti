@@ -3,6 +3,7 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -14,6 +15,7 @@ from louti_bringup.patrol_localization import (
     seed_alignment, transform_difference,
     validate_calibration,
     SeedReceipt, SavedStartSeeder, operator_feedback,
+    spin_and_cleanup_localizer,
 )
 
 
@@ -29,6 +31,34 @@ def room(seed=9, count=750):
 
 
 class PatrolLocalizationTests(unittest.TestCase):
+    def test_ros_shutdown_does_not_publish_to_invalid_context(self):
+        ros, node = Mock(), Mock()
+        ros.ok.return_value = False
+        ros.spin.side_effect = RuntimeError('failed to initialize wait set: context is not valid')
+        spin_and_cleanup_localizer(node, ros, False)
+        node.valid_pub.publish.assert_not_called()
+        node.worker.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        node.destroy_node.assert_called_once()
+        ros.shutdown.assert_not_called()
+
+    def test_live_ros_errors_are_not_hidden_and_cleanup_still_runs(self):
+        ros, node = Mock(), Mock()
+        ros.ok.return_value = True
+        ros.spin.side_effect = RuntimeError('actual matcher failure')
+        with self.assertRaisesRegex(RuntimeError, 'actual matcher failure'):
+            spin_and_cleanup_localizer(node, ros, False)
+        node.valid_pub.publish.assert_called_once_with(False)
+        node.worker.shutdown.assert_called_once()
+        node.destroy_node.assert_called_once()
+
+    def test_shutdown_race_during_final_invalid_publication_is_quiet(self):
+        ros, node = Mock(), Mock()
+        ros.ok.side_effect = [True, False, False]
+        node.valid_pub.publish.side_effect = RuntimeError('publisher context is invalid')
+        spin_and_cleanup_localizer(node, ros, False)
+        node.worker.shutdown.assert_called_once()
+        node.destroy_node.assert_called_once()
+
     def test_known_rigid_transform_preserves_three_dimensional_stair_height(self):
         saved = room()
         axis = np.array([.15, -.2, .8]); axis /= np.linalg.norm(axis)

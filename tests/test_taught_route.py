@@ -11,7 +11,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
-from louti_bringup.taught_route import TeachingRoute, load_replay_route, recording_blocker
+from louti_bringup.taught_route import (TeachingRoute, TeachingCapture, TeachingJournal,
+    load_replay_route, recording_blocker)
 from louti_bringup.patrol_mission import prepare_saved_replay
 
 
@@ -30,7 +31,97 @@ def record(m):
     return r
 
 
+def state_at(t, position, valid=True, shift=0.):
+    body = np.eye(4); body[:3,3] = position
+    alignment = np.eye(4); alignment[0,3] = shift
+    return dict(session='s', body=body, body_rx=t, body_stamp=100.+t,
+        live=True, live_rx=t, armed=False, armed_rx=t, status_rx=t,
+        status={'valid':valid, 'map_id':'test-map-identity', 'session_id':'s',
+                'calibration_verified':True, 'reason':'Confirming localization: 1/3 scans'},
+        alignment=alignment, alignment_rx=t)
+
+
+def capture_at_start(journal=None):
+    capture = TeachingCapture(TeachingRoute(archive(), journal=journal))
+    capture.step(state_at(0., [0.,0.,.3]), 0., 100.)
+    capture.step(state_at(1., [0.,0.,.3]), 1., 101.)
+    return capture
+
+
 class TaughtRouteTests(unittest.TestCase):
+    def test_three_scan_reconfirmation_buffers_actual_stair_poses_then_saves(self):
+        c = capture_at_start()
+        stamps = [101.]
+        for i in range(1, 17):
+            t = 1.+i*.1
+            p = [i*.025, 0., .3+i*.015]
+            label = c.step(state_at(t, p, valid=False), t, 100.+t)
+            stamps.append(100.+t)
+            self.assertIn('暂存', label)
+        self.assertEqual(len(c.recorder.positions), 1)
+        self.assertEqual(len(c.pending), 16)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'new.json'
+            with self.assertRaisesRegex(ValueError, '等待地图确认'):
+                c.save(path)
+            self.assertFalse(path.exists())
+            t = 2.7
+            c.step(state_at(t, [.425,0.,.555], shift=.02), t, 100.+t)
+            stamps.append(100.+t)
+            self.assertEqual(c.recovered_frames, 16)
+            np.testing.assert_allclose(c.recorder.stamps, stamps)
+            # All rising LIO samples survive, transformed only after verification.
+            for i, position in enumerate(c.recorder.positions[1:], 1):
+                np.testing.assert_allclose(position, [i*.025+.02, 0., .3+i*.015])
+            c.save(path)
+            loaded = load_replay_route(c.recorder.map, path)
+            np.testing.assert_allclose(loaded.points[-1], [.445,0.,.555])
+
+    def test_recovery_with_large_map_shift_or_rotation_cannot_join_buffer(self):
+        for kind in ('translation', 'rotation'):
+            c = capture_at_start()
+            c.step(state_at(1.1, [.02,0.,.3], valid=False), 1.1, 101.1)
+            restored = state_at(1.2, [.04,0.,.3], shift=.3 if kind=='translation' else 0.)
+            if kind == 'rotation':
+                theta = np.radians(6.)
+                restored['alignment'][:2,:2] = [[np.cos(theta),-np.sin(theta)],[np.sin(theta),np.cos(theta)]]
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, '修正'):
+                c.step(restored, 1.2, 101.2)
+            self.assertEqual(len(c.recorder.positions), 1)
+
+    def test_map_reconfirmation_deadline_is_bounded(self):
+        c = capture_at_start()
+        for i in range(1, 41):
+            t = 1.+i*.1
+            c.step(state_at(t, [i*.005,0.,.3], valid=False), t, 100.+t)
+        with self.assertRaisesRegex(ValueError, '超过 4 秒'):
+            c.step(state_at(5.2, [.21,0.,.3]), 5.2, 105.2)
+
+    def test_reconfirmation_never_masks_live_sensor_failure(self):
+        c = capture_at_start()
+        s = state_at(1.1, [.02,0.,.3], valid=False)
+        s['live'] = False
+        with self.assertRaisesRegex(ValueError, '实时机身'):
+            c.step(s, 1.1, 101.1)
+        self.assertFalse(c.pending)
+
+    def test_interrupted_capture_remains_on_disk_but_is_not_runnable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'new.json'
+            journal = TeachingJournal(path, archive().map_id)
+            c = capture_at_start(journal)
+            journal.write(kind='raw', world_body=state_at(1.1,[.02,0.,.3])['body'].tolist(), source_stamp=101.1)
+            c.step(state_at(1.1, [.02,0.,.3], valid=False), 1.1, 101.1)
+            journal.write(kind='interrupted', reason='test interruption')
+            # Readable from disk before shutdown, including accepted prefix.
+            rows = [json.loads(line) for line in journal.path.read_text().splitlines()]
+            self.assertEqual([row['kind'] for row in rows], ['header','accepted','raw','interrupted'])
+            self.assertFalse(rows[0]['complete'])
+            journal.close()
+            self.assertFalse(path.exists())
+            with self.assertRaises(ValueError):
+                load_replay_route(archive(), journal.path)
+
     def test_new_route_is_used_for_execution_while_original_map_is_unchanged(self):
         m = archive()
         original = copy.deepcopy(m)
