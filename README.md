@@ -9,7 +9,7 @@
 | 部分 | 实现 |
 | --- | --- |
 | 环境 | 独立 `louti:humble` 镜像、`louti-indoor` 容器；不改主机 ROS、农场镜像或服务 |
-| 传感器 | 固定版本官方 MID360S 驱动、SDK2；原始点云和 IMU 使用同一个固定时钟偏移 |
+| 传感器 | 固定版本官方 MID360S 驱动、SDK2；保留驱动的 ROS 时间戳，检查两路数据是否过期、超前或重置 |
 | 建图定位 | FAST-LIO ROS2；增加重力对齐初始化，避免倾斜雷达造成“楼层倾斜” |
 | 机身位姿 | 真实 `base_link ← LiDAR` 标定与内部 LiDAR→IMU 外参分别组合，不重复变换 |
 | 规划 | 固定版本 SCAN-Planner ROS2 核心；三维关键点序列、三维占据避障 |
@@ -30,6 +30,8 @@ bash scripts/setup.sh
 ```
 
 镜像第一次会下载 Humble、固定版本源码并编译，网络或机载算力较慢时需要较长时间，建议测试前完成。可用 `LOUTI_BUILD_JOBS=1 scripts/louti build` 降低编译内存。不会自动安装 Docker、升级主机包或修改 `.bashrc`。
+
+已构建旧镜像且启动时出现 `imu stamp is in the future after fixed alignment`：更新仓库后可用 `docker build --network none -t louti:humble -f docker/Dockerfile.clock-fix .` 更新时钟模块。该补丁沿用本机现有室内镜像，不重新编译 C++，构建时会运行时钟回归测试；成功后用 `scripts/louti stop`、`scripts/louti start` 重建室内容器。时钟修复会开启新的建图会话，旧会话路线不能复用。
 
 然后只读复制现有硬件配置。`--livox-config` 必须替换成**当前实机驱动实际使用的 MID360S JSON 文件路径**，不能用本仓库示例 IP；网卡也使用实际连 Go2 的网卡。
 

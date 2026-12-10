@@ -1,0 +1,16 @@
+# Apply only the Python clock fix to an already-built indoor image.
+# The existing local image provides all ROS/C++ dependencies; no downloads.
+ARG LOUTI_BASE_IMAGE=louti:humble
+FROM ${LOUTI_BASE_IMAGE}
+
+COPY src/louti_bringup/louti_bringup/sensor_clock.py /opt/louti/src/louti_bringup/louti_bringup/sensor_clock.py
+COPY tests/test_sensor_clock.py /opt/louti/tests/test_sensor_clock.py
+
+# Update the actual installed module as well as its source. Colcon may install
+# a copy or a symlink, so discover the path rather than assuming Python 3.10.
+RUN /usr/local/bin/louti-entrypoint python3 -c \
+    "from pathlib import Path; import shutil; import louti_bringup.sensor_clock as clock; src=Path('/opt/louti/src/louti_bringup/louti_bringup/sensor_clock.py'); dst=Path(clock.__file__); shutil.copyfile(src,dst) if src.resolve()!=dst.resolve() else None; assert src.read_bytes()==dst.read_bytes()" \
+    && /usr/local/bin/louti-entrypoint python3 -m unittest discover \
+       -s /opt/louti/tests -p test_sensor_clock.py -v
+
+LABEL io.louti.clock-fix="preserve-driver-epoch-v1"

@@ -1,11 +1,13 @@
-"""Keep Livox point/IMU time on one fixed ROS-time offset.
+"""Validate Livox point/IMU ROS timestamps without rebasing either stream.
 
-The first accepted LiDAR stamp anchors sensor time to receipt ROS time. It cannot
-prove the age of an already buffered first packet: start on a stationary robot,
-with one live driver, and inspect the live streams before arming. Once anchored,
-the offset never changes. Per-point nanosecond offsets and IMU values are not
-modified. Any clock discontinuity or stale active stream latches a fault; restart
-the mapping session after fixing its cause, rather than shifting a live map.
+The pinned Livox driver already emits host timestamps when unsynchronized, or
+absolute PTP/GPS timestamps when synchronized. A point cloud is stamped at its
+first point, before scan accumulation and transport. Using its receipt time as
+an epoch anchor would therefore add that latency to later IMU stamps. Preserve
+the supplied ROS stamps and timebase with zero offset. A different sensor epoch
+is unsupported: fix the source clock instead of shifting a live mapping session.
+Any clock discontinuity or stale active stream latches a fault; restart the
+mapping session after fixing its cause. IMU values and point offsets are intact.
 
 Core classes deliberately have no ROS dependency so timing failures can be tested
 without starting hardware or publishing movement.
@@ -41,7 +43,7 @@ class AlignedSample:
 
 
 class SensorClock:
-    """One sensor epoch, two streams, and no automatic recovery after a fault."""
+    """One ROS epoch, two streams, no timestamp rebasing or fault recovery."""
 
     def __init__(self, *, max_age_sec: float = 0.5, max_future_sec: float = 0.15,
                  stream_timeout_sec: float = 0.5, clock_jump_sec: float = 0.25,
@@ -59,6 +61,7 @@ class SensorClock:
         self.clock_jump_ns = round(clock_jump_sec * NS)
         self.queue_size = int(preinit_queue_size)
         self.timebase_tolerance_ns = int(timebase_tolerance_ns)
+        # None waits for the first LiDAR; the only supported active offset is 0.
         self.offset_ns: int | None = None
         self.fault = ""
         self._pending: deque[Sample] = deque()
@@ -89,18 +92,23 @@ class SensorClock:
         self._last_clock = (ros_ns, mono_ns)
         return True
 
+    def _check_age(self, stream: str, stamp_ns: int, now_ros_ns: int) -> bool:
+        age = now_ros_ns - stamp_ns
+        if age > self.max_age_ns:
+            return self._fail(f"{stream} stamp is stale in ROS time; source stamps must "
+                              "share the ROS epoch (automatic epoch rebasing is unsupported)")
+        if age < -self.max_future_ns:
+            return self._fail(f"{stream} stamp is in the future in ROS time; source stamps "
+                              "must share the ROS epoch (automatic epoch rebasing is unsupported)")
+        return True
+
     def _align(self, sample: Sample, now_ros_ns: int) -> AlignedSample | None:
         assert self.offset_ns is not None
         aligned = sample.source_ns + self.offset_ns
         if aligned <= 0 or aligned // NS > 2_147_483_647:
             self._fail("Aligned stamp is outside ROS Time range")
             return None
-        age = now_ros_ns - aligned
-        if age > self.max_age_ns:
-            self._fail(f"{sample.stream} stamp is stale after fixed alignment")
-            return None
-        if age < -self.max_future_ns:
-            self._fail(f"{sample.stream} stamp is in the future after fixed alignment")
+        if not self._check_age(sample.stream, aligned, now_ros_ns):
             return None
         timebase = (None if sample.timebase_ns is None else
                     sample.timebase_ns + self.offset_ns)
@@ -141,8 +149,12 @@ class SensorClock:
         self._last_receipt[sample.stream] = sample.mono_ns
 
         if self.offset_ns is None and sample.stream == "imu":
+            # Reject a bad source clock when received; later prefix trimming
+            # must never hide an already stale or future IMU packet.
+            if not self._check_age(sample.stream, sample.source_ns, sample.ros_ns):
+                return []
             self._pending.append(sample)
-            # Before the anchor exists, nothing is valid/published. Keep only a
+            # Before the first LiDAR, nothing is valid/published. Keep only a
             # short recent IMU prefix; old pre-start data never enters the LIO.
             while self._pending and (
                     len(self._pending) > self.queue_size or
@@ -152,8 +164,17 @@ class SensorClock:
 
         candidates = [sample]
         if self.offset_ns is None:
-            self.offset_ns = sample.ros_ns - sample.source_ns
-            candidates = list(self._pending) + candidates
+            # Driver stamps already use ROS time. Never add the first scan's
+            # accumulation/queue latency to either stream's source timestamps.
+            self.offset_ns = 0
+            if self._pending and not self._check_age(
+                    "imu", self._pending[-1].source_ns, sample.ros_ns):
+                return []
+            # Fresh-on-receipt IMU packets can age out while this node waits
+            # for its first LiDAR. Drop only that unpublished prefix; the
+            # newest buffered IMU and current LiDAR must still pass all checks.
+            candidates = [pending for pending in self._pending
+                          if sample.ros_ns - pending.source_ns <= self.max_age_ns] + candidates
             self._pending.clear()
             candidates.sort(key=lambda item: item.source_ns)
 

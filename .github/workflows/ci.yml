@@ -56,6 +56,12 @@ jobs:
           docker build --progress=plain \
             --build-arg BUILD_JOBS=2 --build-arg BUILD_TESTING=ON \
             --tag louti:ci --file docker/Dockerfile . 2>&1 | tee docker-build.log
+      - name: Verify Python-only clock image update
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --network none --build-arg LOUTI_BASE_IMAGE=louti:ci \
+            --tag louti:ci --file docker/Dockerfile.clock-fix .
       - name: Run isolated ROS planner and controller tests
         shell: bash
         run: |
