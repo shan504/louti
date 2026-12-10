@@ -2,10 +2,12 @@
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import struct
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/louti_bringup"))
-from louti_bringup.sensor_clock import NS, Sample, SensorClock, StartupSensorClock, aligned_message
+from louti_bringup.sensor_clock import (NS, Sample, SensorClock, StartupSensorClock,
+                                       AlignedSample, aligned_message, serialized_sensor_stamp)
 
 
 class SensorClockTests(unittest.TestCase):
@@ -227,6 +229,93 @@ class SensorClockTests(unittest.TestCase):
                        {"preinit_queue_size": 0}, {"timebase_tolerance_ns": -1}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SensorClock(**kwargs)
+
+
+class SerializedSensorClockTests(unittest.TestCase):
+    STAMP = 1_800_000_000 * NS + 123456789
+
+    def cdr(self, stream="lidar", frame="louti_lidar", endian="<", count=2):
+        frame_bytes = frame.encode("utf-8") + b"\0"
+        data = bytearray(b"\0\1\0\0" if endian == "<" else b"\0\0\0\0")
+        data.extend(struct.pack(endian + "iII", 1_800_000_000, 123456789, len(frame_bytes)))
+        data.extend(frame_bytes)
+        data.extend(b"\0" * (-(len(data) - 4) % 8))
+        if stream == "imu":
+            data.extend(struct.pack(endian + "37d", *[i / 8.0 for i in range(37)]))
+        else:
+            data.extend(struct.pack(endian + "QI4BI", self.STAMP, count, 1, 0, 0, 0, count))
+            for i in range(count):
+                data.extend(b"\0" * (-(len(data) - 4) % 4))
+                data.extend(struct.pack(endian + "IfffBBB", 1000 + i, .125, -1.25, 2.5, 7, 16, i % 4))
+        return bytes(data)
+
+    def test_cdr1_endianness_and_frame_alignment(self):
+        for endian in ("<", ">"):
+            for frame in ["x" * length for length in range(32)] + ["雷达_imu"]:
+                for stream in ("lidar", "imu"):
+                    with self.subTest(endian=endian, frame=frame, stream=stream):
+                        self.assertEqual(serialized_sensor_stamp(self.cdr(stream, frame, endian), stream),
+                                         (self.STAMP, self.STAMP if stream == "lidar" else None))
+
+    def test_raw_zero_offset_returns_identical_bytes(self):
+        for stream in ("lidar", "imu"):
+            raw = self.cdr(stream)
+            stamp, base = serialized_sensor_stamp(raw, stream)
+            sample = Sample(stream, stamp, stamp, 100 * NS, base, raw)
+            output = aligned_message(AlignedSample(sample, stamp, base))
+            self.assertIs(output, raw)
+            self.assertEqual(output, raw)
+            with self.assertRaisesRegex(ValueError, "zero timestamp offset"):
+                aligned_message(AlignedSample(sample, stamp + 1, base))
+        with self.assertRaisesRegex(ValueError, "zero timestamp offset"):
+            aligned_message(AlignedSample(sample, stamp, 12))
+
+    def test_known_cdr_options_and_tail_padding_are_preserved(self):
+        raw = bytearray(self.cdr())
+        raw[3] = 1
+        raw = bytes(raw) + b"\0\0\0"
+        self.assertEqual(serialized_sensor_stamp(raw, "lidar"), (self.STAMP, self.STAMP))
+        sample = Sample("lidar", self.STAMP, self.STAMP, NS, self.STAMP, raw)
+        self.assertIs(aligned_message(AlignedSample(sample, self.STAMP, self.STAMP)), raw)
+
+    def test_unknown_encapsulation_truncation_and_bad_stamp_rejected(self):
+        good = self.cdr()
+        bad = [good[:n] for n in (0, 3, 8, 15, 18, len(good) - 1)]
+        bad += [b"\0\x03" + good[2:], b"\0\x07" + good[2:]]
+        for field_offset, fmt, value in ((4, "i", -1), (8, "I", NS)):
+            changed = bytearray(good)
+            struct.pack_into("<" + fmt, changed, field_offset, value)
+            bad.append(bytes(changed))
+        for payload in bad:
+            with self.subTest(length=len(payload)), self.assertRaises(ValueError):
+                serialized_sensor_stamp(payload, "lidar")
+        with self.assertRaises(ValueError):
+            serialized_sensor_stamp(self.cdr("imu")[:-1], "imu")
+
+    def test_malformed_frame_and_point_metadata_rejected(self):
+        good = self.cdr(frame="abc")
+        bad = []
+        for length in (0, 1025, len(good) + 1):
+            changed = bytearray(good)
+            struct.pack_into("<I", changed, 12, length)
+            bad.append(bytes(changed))
+        for offset, value in ((19, 1), (17, 0), (16, 255)):
+            changed = bytearray(good)
+            changed[offset] = value
+            bad.append(bytes(changed))
+        changed = bytearray(good)
+        struct.pack_into("<I", changed, 28, 999)  # point_num; timebase starts at 20
+        bad.append(bytes(changed))
+        for payload in bad:
+            with self.subTest(payload=payload[:20]), self.assertRaises(ValueError):
+                serialized_sensor_stamp(payload, "lidar")
+
+    def test_serialization_fault_is_latched_during_startup(self):
+        clock = StartupSensorClock()
+        clock.reject_payload("Invalid serialized lidar: truncated")
+        self.assertIn("truncated", clock.fault)
+        self.assertFalse(clock.healthy(self.STAMP, NS))
+        self.assertEqual(clock.accept(Sample("lidar", self.STAMP, self.STAMP, NS, self.STAMP)), [])
 
 
 class StartupSensorClockTests(unittest.TestCase):

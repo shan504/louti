@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Read-only diagnostic display: raw LIO poses and bounded measured world points."""
+import copy
+from array import array
+import json
+from pathlib import Path
+import time
+import numpy as np
+import yaml
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from geometry_msgs.msg import Point
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import PointCloud2, PointField
+from std_msgs.msg import Bool, ColorRGBA, String
+from visualization_msgs.msg import Marker
+from louti_bringup.geometry import load_mount, imu_from_lidar, transform, body_pose, matrix_quaternion
+from display_core import RollingCloud, decode_cloud, read_mesh
+
+WORLD = 'louti_world'
+PREFIX = '/louti/visualization/'
+
+
+class IndoorDisplay(Node):
+    def __init__(self):
+        super().__init__('louti_diagnostic_display')
+        config = self.declare_parameter('config_file', '/project-config/local/robot.yaml').value
+        cfg = yaml.safe_load(Path(config).read_text())
+        lio = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
+        self.mount = load_mount(cfg['body_from_lidar_file'])
+        self.il = imu_from_lidar(lio['extrinsic_T'], lio['extrinsic_R'])
+        self.clouds = RollingCloud()
+        self.pose, self.odom_rx, self.valid_rx, self.cloud_rx = None, 0., 0., 0.
+        self.valid, self.reason = False, 'Waiting for localization health'
+        self.cloud_stamp, self.session = None, None
+        self.cloud_header = None
+        self.model_pub = self.create_publisher(Marker, PREFIX + 'go2_model', 2)
+        self.label_pub = self.create_publisher(Marker, PREFIX + 'label', 2)
+        self.cloud_pub = self.create_publisher(PointCloud2, PREFIX + 'dense_cloud', qos_profile_sensor_data)
+        self.status_pub = self.create_publisher(String, PREFIX + 'status', 2)
+        vertices, colors = read_mesh(Path(__file__).parent / 'assets/go2/standing.npz')
+        self.models = {}
+        for valid in (False, True):
+            model = Marker()
+            model.header.frame_id = WORLD
+            model.ns, model.id, model.type = 'go2_fixed_standing_diagnostic', 0, Marker.TRIANGLE_LIST
+            model.action = Marker.ADD
+            model.scale.x = model.scale.y = model.scale.z = 1.
+            model.color = ColorRGBA(r=1., g=1., b=1., a=1.)
+            model.lifetime.sec = 2
+            model.points = [Point(x=float(x), y=float(y), z=float(z)) for x, y, z in vertices]
+            model.colors = ([ColorRGBA(r=float(r), g=float(g), b=float(b), a=float(a))
+                             for r, g, b, a in colors] if valid else
+                            [ColorRGBA(r=1., g=.12, b=.08, a=.6) for _ in vertices])
+            self.models[valid] = model
+        self.create_subscription(Odometry, '/louti/lio/odometry', self.odom, qos_profile_sensor_data)
+        self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud, qos_profile_sensor_data)
+        self.create_subscription(Bool, '/louti/localization_valid', self.health, 10)
+        self.create_subscription(String, '/louti/localization_status', self.status, 10)
+        self.create_subscription(String, '/louti/session_id', self.new_session,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_timer(.5, self.draw_model)
+        self.create_timer(1., self.draw_cloud)
+        self.get_logger().info('Display only: fixed standing mesh; raw LIO pose; 3 s / 200000 measured points. No control outputs.')
+
+    def new_session(self, msg):
+        if self.session is not None and msg.data != self.session:
+            deleted = Marker()
+            deleted.header.frame_id = WORLD
+            deleted.ns, deleted.id = 'go2_fixed_standing_diagnostic', 0
+            deleted.action = Marker.DELETE
+            self.model_pub.publish(deleted)
+            self.clouds.clear()
+            self.pose, self.cloud_stamp, self.cloud_header = None, None, None
+            self.valid, self.valid_rx = False, 0.
+        self.session = msg.data
+
+    def health(self, msg):
+        self.valid, self.valid_rx = msg.data, time.monotonic()
+
+    def status(self, msg):
+        self.reason = msg.data[:256]
+
+    def odom(self, msg):
+        if msg.header.frame_id != WORLD or msg.child_frame_id != 'louti_imu':
+            return
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        try:
+            wb = body_pose(transform([p.x, p.y, p.z], [q.x, q.y, q.z, q.w]), self.mount, self.il)
+            pose = copy.deepcopy(msg.pose.pose)
+            pose.position.x, pose.position.y, pose.position.z = map(float, wb[:3, 3])
+            quat = matrix_quaternion(wb[:3, :3])
+            pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = map(float, quat)
+            self.pose, self.odom_rx = pose, time.monotonic()
+        except (ValueError, TypeError, np.linalg.LinAlgError) as exc:
+            self.get_logger().warning(str(exc))
+
+    def cloud(self, msg):
+        if msg.header.frame_id != WORLD:
+            return
+        try:
+            points = decode_cloud(msg)
+        except ValueError as exc:
+            self.get_logger().warning(str(exc), throttle_duration_sec=5.)
+            return
+        stamp = msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec
+        if self.cloud_stamp is not None and stamp < self.cloud_stamp:
+            self.clouds.clear()
+        self.cloud_rx = time.monotonic()
+        self.clouds.add(points, self.cloud_rx)
+        self.cloud_stamp, self.cloud_header = stamp, copy.deepcopy(msg.header)
+
+    def draw_model(self):
+        now = time.monotonic()
+        fresh = self.pose is not None and now - self.odom_rx < .5
+        valid = fresh and self.valid and now - self.valid_rx < .5
+        stamp = self.get_clock().now().to_msg()
+        if self.pose is not None:
+            model = self.models[bool(valid)]
+            model.header.stamp, model.pose = stamp, self.pose
+            self.model_pub.publish(model)
+        label = Marker()
+        label.header.frame_id, label.header.stamp = WORLD, stamp
+        label.ns, label.id, label.type = 'diagnostic_status', 0, Marker.TEXT_VIEW_FACING
+        label.action, label.scale.z = Marker.ADD, .14
+        label.pose.orientation.w = 1.
+        if self.pose is not None:
+            label.pose.position = copy.deepcopy(self.pose.position)
+        label.pose.position.z += .7
+        label.color = ColorRGBA(r=1., g=.8 if valid else .15, b=.1, a=1.)
+        state = 'LIO HEALTH VALID' if valid else ('NO FRESH RAW ODOM' if not fresh else 'LOCALIZATION INVALID')
+        label.text = f'{state}\nDIAGNOSTIC RAW LIO / FIXED STANDING MESH'
+        label.lifetime.sec = 2
+        self.label_pub.publish(label)
+        self.status_pub.publish(String(data=json.dumps({
+            'display_only': True, 'model': 'fixed standing; no joint telemetry',
+            'pose': 'raw LIO with actual body<-LiDAR and IMU<-LiDAR transforms',
+            'localization_valid': bool(valid), 'localization_status': self.reason,
+            'raw_odom_fresh': bool(fresh), 'cloud_fresh': now - self.cloud_rx < .5,
+            'window_seconds': 3., 'max_points': 200000, 'points': self.clouds.count,
+            'frame': WORLD, 'pose_smoothing': False})))
+
+    def draw_cloud(self):
+        points = self.clouds.snapshot(time.monotonic())
+        out = PointCloud2()
+        if self.cloud_header is not None:
+            out.header = copy.deepcopy(self.cloud_header)
+        else:
+            out.header.frame_id = WORLD
+            out.header.stamp = self.get_clock().now().to_msg()
+        out.height, out.width = 1, len(points)
+        out.fields = [PointField(name=name, offset=i * 4, datatype=PointField.FLOAT32, count=1)
+                      for i, name in enumerate(('x', 'y', 'z', 'intensity'))]
+        out.point_step, out.row_step, out.is_dense = 16, len(points) * 16, True
+        # ROS generated setters accept array('B') directly; avoid validating
+        # millions of individual Python integers on every dense-cloud update.
+        out.data = array('B', points.astype('<f4', copy=False).tobytes())
+        self.cloud_pub.publish(out)
+
+
+def main():
+    rclpy.init()
+    node = IndoorDisplay()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

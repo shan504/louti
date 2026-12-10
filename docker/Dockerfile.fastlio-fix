@@ -1,0 +1,29 @@
+# Repair the existing indoor FAST-LIO runtime without downloading dependencies
+# or rebuilding the planner/driver. Keep the current sensor-clock fixes.
+ARG LOUTI_BASE_IMAGE=louti:humble
+FROM ${LOUTI_BASE_IMAGE}
+ARG BUILD_JOBS=2
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+USER root
+WORKDIR /opt/louti
+COPY scripts/fetch_dependencies.py /opt/louti/scripts/fetch_dependencies.py
+COPY tests/test_lio_dependencies.py /opt/louti/tests/test_lio_dependencies.py
+COPY src/louti_bringup/louti_bringup/sensor_clock.py /opt/louti/src/louti_bringup/louti_bringup/sensor_clock.py
+COPY tests/test_sensor_clock.py tests/ros_sensor_clock_serialization.py /opt/louti/tests/
+RUN /usr/local/bin/louti-entrypoint python3 -c \
+    "from pathlib import Path; import shutil; import louti_bringup.sensor_clock as clock; src=Path('/opt/louti/src/louti_bringup/louti_bringup/sensor_clock.py'); dst=Path(clock.__file__); shutil.copyfile(src,dst) if src.resolve()!=dst.resolve() else None; assert src.read_bytes()==dst.read_bytes()" \
+    && /usr/local/bin/louti-entrypoint python3 -m unittest discover \
+       -s /opt/louti/tests -p test_sensor_clock.py -v \
+    && for middleware in rmw_cyclonedds_cpp rmw_fastrtps_cpp; do \
+         ROS_DOMAIN_ID=197 ROS_LOCALHOST_ONLY=1 RMW_IMPLEMENTATION="$middleware" \
+           /usr/local/bin/louti-entrypoint python3 /opt/louti/tests/ros_sensor_clock_serialization.py || exit 1; \
+       done
+RUN python3 -c "import runpy; from pathlib import Path; p=runpy.run_path('/opt/louti/scripts/fetch_dependencies.py'); root=Path('/opt/louti_deps/src/fast_lio/src'); files={'laserMapping.cpp':p['patch_missing_imu_guard'], 'IMU_Processing.hpp':p['patch_imu_initialization']}; [(file.write_text(patch(file.read_text()))) for name,patch in files.items() for file in [root/name]]" \
+    && python3 -m unittest discover -s /opt/louti/tests -p test_lio_dependencies.py -v
+RUN source /opt/ros/humble/setup.bash \
+    && source /opt/louti/install/local_setup.bash \
+    && CMAKE_BUILD_PARALLEL_LEVEL="${BUILD_JOBS}" colcon build \
+       --base-paths /opt/louti_deps/src/fast_lio --packages-select fast_lio \
+       --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+LABEL io.louti.fastlio-fix="raw-clock-fresh-scan-initialized-imu-v1"
+WORKDIR /runtime

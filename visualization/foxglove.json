@@ -1,0 +1,131 @@
+{
+  "configById": {
+    "3D!louti": {
+      "followTf": "louti_world",
+      "fixedFrame": "louti_world",
+      "followMode": "follow-none",
+      "cameraState": {
+        "perspective": true,
+        "distance": 8,
+        "phi": 55,
+        "thetaOffset": 120,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 1000
+      },
+      "scene": {
+        "backgroundColor": "#15191d",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 0.3,
+          "lineWidth": 0
+        }
+      },
+      "transforms": {},
+      "topics": {
+        "/louti/visualization/dense_cloud": {
+          "visible": true,
+          "pointSize": 1.5,
+          "colorMode": "colormap",
+          "colorField": "z",
+          "colorMap": "turbo",
+          "decayTime": 0,
+          "minValue": -1.0,
+          "maxValue": 4.0
+        },
+        "/louti/visualization/go2_model": {
+          "visible": true
+        },
+        "/louti/visualization/label": {
+          "visible": true
+        },
+        "/louti/lio/cloud_registered": {
+          "visible": false,
+          "pointSize": 2,
+          "colorMode": "flat",
+          "flatColor": "#36e5ffff",
+          "decayTime": 0
+        },
+        "/louti/lio/path": {
+          "visible": false,
+          "type": "line",
+          "lineWidth": 0.025
+        }
+      },
+      "layers": {},
+      "imageMode": {},
+      "foxglovePanelTitle": "室内3秒稠密点云 / Go2固定站姿 / 原始LIO诊断"
+    },
+    "RawMessages!display": {
+      "topicPath": "/louti/visualization/status",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    },
+    "RawMessages!valid": {
+      "topicPath": "/louti/localization_valid",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    },
+    "RawMessages!localization": {
+      "topicPath": "/louti/localization_status",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    },
+    "RawMessages!clock": {
+      "topicPath": "/louti/sensor_clock_valid",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "first": "3D!louti",
+    "second": {
+      "first": "RawMessages!display",
+      "second": {
+        "first": "RawMessages!valid",
+        "second": {
+          "first": "RawMessages!localization",
+          "second": "RawMessages!clock",
+          "direction": "column",
+          "splitPercentage": 55
+        },
+        "direction": "column",
+        "splitPercentage": 20
+      },
+      "direction": "column",
+      "splitPercentage": 55
+    },
+    "direction": "row",
+    "splitPercentage": 76
+  }
+}

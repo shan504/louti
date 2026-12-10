@@ -20,11 +20,66 @@ from collections import deque
 from copy import copy
 from dataclasses import dataclass
 import math
+import struct
 import time
 from typing import Any
 
 
 NS = 1_000_000_000
+MAX_FRAME_ID_BYTES = 1024
+
+
+def serialized_sensor_stamp(payload: bytes, stream: str) -> tuple[int, int | None]:
+    """Read the bounded CDR1 header only; never deserialize a point array.
+
+    CDR alignment starts AFTER the four-byte encapsulation, not at byte zero.
+    Both CDR1 endiannesses are supported. Encapsulation options, including DDS
+    tail padding, are preserved rather than rewritten. Typed ROS serialization
+    tests verify this layout against the installed Humble message generators.
+    """
+    if not isinstance(payload, bytes):
+        raise ValueError("Serialized sensor input must be bytes")
+    if stream not in ("lidar", "imu"):
+        raise ValueError("Unknown serialized sensor stream")
+    if len(payload) < 16:
+        raise ValueError("Truncated CDR encapsulation or Header")
+    kind = payload[:2]
+    if kind not in (b"\x00\x00", b"\x00\x01"):
+        raise ValueError("Unsupported CDR representation; require CDR1 BE or LE")
+    endian = "<" if kind == b"\x00\x01" else ">"
+    sec, nanosec, frame_size = struct.unpack_from(endian + "iII", payload, 4)
+    if sec < 0 or nanosec >= NS:
+        raise ValueError("Malformed ROS header stamp")
+    if not 1 <= frame_size <= MAX_FRAME_ID_BYTES:
+        raise ValueError("Invalid or oversized CDR frame_id length")
+    frame_end = 16 + frame_size
+    if frame_end > len(payload):
+        raise ValueError("Truncated CDR frame_id")
+    frame = payload[16:frame_end]
+    if frame[-1] != 0 or b"\x00" in frame[:-1]:
+        raise ValueError("Malformed NUL-terminated CDR frame_id")
+    try:
+        frame[:-1].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Malformed UTF-8 CDR frame_id") from exc
+    aligned = 4 + ((12 + frame_size + 7) // 8) * 8
+    stamp = sec * NS + nanosec
+    if stream == "imu":
+        if len(payload) < aligned + 37 * 8:
+            raise ValueError("Truncated serialized IMU")
+        return stamp, None
+    if len(payload) < aligned + 20:
+        raise ValueError("Truncated CustomMsg timebase or point metadata")
+    timebase, point_num = struct.unpack_from(endian + "QI", payload, aligned)
+    count = struct.unpack_from(endian + "I", payload, aligned + 16)[0]
+    if point_num != count:
+        raise ValueError("CustomMsg point_num does not match serialized sequence")
+    # Each CustomPoint has 19 data bytes; the next point starts on a 4-byte
+    # boundary. Check the byte extent arithmetically without touching points.
+    required = aligned + 20 + (20 * count - 1 if count else 0)
+    if len(payload) < required:
+        raise ValueError("Truncated serialized CustomPoint sequence")
+    return stamp, timebase
 
 
 @dataclass(frozen=True)
@@ -373,9 +428,13 @@ class StartupSensorClock:
         self._tick(ros_ns, mono_ns)
         return False
 
+    def reject_payload(self, reason: str):
+        """Malformed serialized input is a latched fault in every phase."""
+        self._guard._fail(reason)
+
 
 def aligned_message(aligned: AlignedSample):
-    """Copy stamp-bearing fields, sharing untouched sensor arrays read-only.
+    """Pass raw CDR bytes unchanged; retain typed compatibility for callers.
 
     A CustomMsg contains thousands of points. Deep-copying that array on every
     scan adds avoidable latency; rclpy.publish serializes the message before
@@ -383,6 +442,11 @@ def aligned_message(aligned: AlignedSample):
     or IMU vectors. The input header and stamp remain unchanged.
     """
     original = aligned.sample.payload
+    if isinstance(original, bytes):
+        if (aligned.stamp_ns != aligned.sample.source_ns or
+                aligned.timebase_ns != aligned.sample.timebase_ns):
+            raise ValueError("Raw serialized passthrough requires zero timestamp offset")
+        return original
     result = copy(original)
     result.header = copy(original.header)
     result.header.stamp = copy(original.header.stamp)
@@ -421,20 +485,27 @@ def main(args=None):
                 "imu": self.create_publisher(Imu, "/louti/livox/imu", output_qos)}
             self.status = self.create_publisher(Bool, "/louti/sensor_clock_valid", 10)
             self.create_subscription(CustomMsg, "/louti/raw/lidar",
-                                     lambda msg: self.receive("lidar", msg), qos_profile_sensor_data)
+                                     lambda msg: self.receive("lidar", msg), qos_profile_sensor_data,
+                                     raw=True)
             self.create_subscription(Imu, "/louti/raw/imu",
-                                     lambda msg: self.receive("imu", msg), qos_profile_sensor_data)
+                                     lambda msg: self.receive("imu", msg), qos_profile_sensor_data,
+                                     raw=True)
             self.create_timer(1.0 / heartbeat_hz, self.heartbeat)
             self.reported_fault = ""
             self.status.publish(Bool(data=False))
+            self.get_logger().info("RAW_CDR_PASSTHROUGH: raw CDR passthrough 已启用; LiDAR + IMU, zero offset, no Python point conversion")
             self.get_logger().info("Waiting for fresh LiDAR/IMU startup data; sensor output is gated")
 
         def receive(self, stream, msg):
             now_ros = self.get_clock().now().nanoseconds
             now_mono = time.monotonic_ns()
-            stamp = msg.header.stamp.sec * NS + msg.header.stamp.nanosec
-            sample = Sample(stream, stamp, now_ros, now_mono,
-                            msg.timebase if stream == "lidar" else None, msg)
+            try:
+                stamp, timebase = serialized_sensor_stamp(msg, stream)
+            except ValueError as exc:
+                self.clock_alignment.reject_payload(f"Invalid serialized {stream}: {exc}")
+                self.report_fault()
+                return
+            sample = Sample(stream, stamp, now_ros, now_mono, timebase, msg)
             was_active = self.clock_alignment.active
             for aligned in self.clock_alignment.accept(sample):
                 self.outputs[aligned.sample.stream].publish(aligned_message(aligned))

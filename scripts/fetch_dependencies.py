@@ -14,7 +14,7 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH_VERSION = "louti-fastlio-zup-map-v1"
+PATCH_VERSION = "louti-fastlio-zup-map-imu-guards-v2"
 IMU_BLOB = "f35378f9d100843995e117a9fe8236294bd9b34e"
 MAPPING_BLOB = "d441261cf44a01649cb7f7ffcae19127521c18c0"
 
@@ -31,6 +31,57 @@ def replace_once(source: str, old: str, new: str) -> str:
     return source.replace(old, new, 1)
 
 
+def patch_missing_imu_guard(source: str) -> str:
+    """Reject scans without IMU coverage; never reuse a prior output cloud."""
+    original = "            p_imu->Process(Measures, kf, feats_undistort);"
+    marker = "            // LOUTI: clear the prior scan before any IMU early return."
+    replacement = marker + """
+            feats_undistort->clear();
+            if (Measures.imu.empty())
+            {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                    "LOUTI: dropping LiDAR scan without IMU coverage");
+                return;
+            }
+""" + original
+    if marker in source:
+        if source.count(replacement) != 1 or source.count(original) != 1:
+            raise RuntimeError("Existing missing-IMU guard differs; refusing to guess")
+        return source
+    return replace_once(source, original, replacement)
+
+
+def patch_imu_initialization(source: str) -> str:
+    """Initialize propagation history and anchor it at the last init scan end."""
+    replacements = []
+    for context, original in (
+            ("constructor", "  angvel_last     = Zero3d;"),
+            ("reset", "  angvel_last       = Zero3d;")):
+        marker = f"  // LOUTI: initialize IMU propagation history on {context}."
+        replacement = (marker + "\n  acc_s_last = Zero3d;\n"
+                       "  last_lidar_end_time_ = -1.0;\n" + original)
+        replacements.append((marker, original, replacement))
+    original = """    last_imu_   = meas.imu.back();
+
+    state_ikfom imu_state = kf_state.get_x();"""
+    marker = "    // LOUTI: static initialization ends at this scan's actual end time."
+    replacement = """    last_imu_   = meas.imu.back();
+""" + marker + """
+    last_lidar_end_time_ = meas.lidar_end_time;
+    acc_s_last = Zero3d;
+
+    state_ikfom imu_state = kf_state.get_x();"""
+    replacements.append((marker, original, replacement))
+    for marker, original, replacement in replacements:
+        if marker in source:
+            if (source.count(replacement) != 1 or
+                    source.count(original) != replacement.count(original)):
+                raise RuntimeError("Existing IMU initialization guard differs; refusing to guess")
+        else:
+            source = replace_once(source, original, replacement)
+    return source
+
+
 def patch_imu(source: str) -> str:
     """Make +Z oppose gravity, including when the sensor is mounted at a tilt."""
     source = replace_once(source, "  init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);",
@@ -43,7 +94,7 @@ def patch_imu(source: str) -> str:
       mean_acc / acc_norm, V3D(0.0, 0.0, 1.0)).normalized();
   init_state.rot = SO3(q_world_imu);
   init_state.grav = S2(V3D(0.0, 0.0, -G_m_s2));""")
-    return "#include <cmath>\n#include <stdexcept>\n" + source
+    return patch_imu_initialization("#include <cmath>\n#include <stdexcept>\n" + source)
 
 
 def patch_mapping(source: str) -> str:
@@ -92,7 +143,7 @@ def patch_mapping(source: str) -> str:
     # Frame IDs are constants in this revision. Keep them separate from Go2 TF.
     source = source.replace('"camera_init"', '"louti_world"')
     source = source.replace('"body"', '"louti_imu"')
-    return source
+    return patch_missing_imu_guard(source)
 
 
 def prepare_patch(repo: Path, relative: str, expected_blob: str, transform) -> None:

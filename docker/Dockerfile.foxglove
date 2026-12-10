@@ -1,4 +1,5 @@
 # Add visualization to the already-built indoor image; no source/C++ rebuild.
+# The diagnostic Python node/assets are mounted read-only from visualization/.
 ARG LOUTI_BASE_IMAGE=louti:humble
 FROM ${LOUTI_BASE_IMAGE}
 USER root

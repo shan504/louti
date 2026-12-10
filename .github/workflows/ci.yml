@@ -62,6 +62,12 @@ jobs:
           set -euo pipefail
           docker build --network none --build-arg LOUTI_BASE_IMAGE=louti:ci \
             --tag louti:ci --file docker/Dockerfile.clock-fix .
+      - name: Verify incremental field runtime repair
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --network none --build-arg LOUTI_BASE_IMAGE=louti:ci \
+            --tag louti:ci --file docker/Dockerfile.fastlio-fix .
       - name: Run isolated ROS planner and controller tests
         shell: bash
         run: |
