@@ -25,14 +25,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--map', required=True)
     parser.add_argument('--output', required=True)
+    parser.add_argument('--resilient', action='store_true', help='等待短暂位姿异常恢复，保留断点记录')
+    parser.add_argument('--optimize-stairs', action='store_true', help='保存新路线时局部去回摆并有界平滑')
     opts = parser.parse_args()
     destination = Path(opts.output)
     if destination.exists():
         raise ValueError('轨迹名称已经存在，请换一个名称；旧轨迹不会覆盖')
     archive = PatrolMap(opts.map)
     journal = TeachingJournal(destination, archive.map_id)
-    recorder = TeachingRoute(archive, journal=journal)
-    capture = TeachingCapture(recorder)
+    recorder = TeachingRoute(archive, journal=journal, resilient=opts.resilient)
+    capture = TeachingCapture(recorder, resilient=opts.resilient)
     rclpy.init()
     node = Node('louti_manual_teaching_recorder')
     state = dict(session=None, body=None, body_rx=-math.inf, body_stamp=0.,
@@ -41,7 +43,7 @@ def main():
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
     def session(msg):
-        if recorder.session and msg.data != recorder.session:
+        if recorder.session and msg.data != recorder.session and not opts.resilient:
             recorder.fail('录制期间实时定位会话改变')
         state['session'] = msg.data
 
@@ -81,7 +83,11 @@ def main():
     saved = False
     print('仅遥控录制，不发送自主运动指令。保持原地图起点和朝向，等待“录制已开始”再推摇杆。', flush=True)
     print('到终点先用遥控停稳，再输入 q 回车保存；Ctrl+C 结束并保留采集记录，不生成可复走轨迹。', flush=True)
-    print('起点地图对齐后固定坐标锚点；沿途地图复核只报告，不再因 4 秒等待退出。实时里程计断流、跳变仍会中止。', flush=True)
+    print('起点地图对齐后固定坐标锚点；沿途地图复核只报告，不再因 4 秒等待退出。', flush=True)
+    if opts.resilient:
+        print('宽容录制：初始化不限时；位姿无效先等待。恢复源时间间隔允许 2 秒，其中超过 0.8 秒的漏采段位移需在 15 厘米内；真实跳变/长断流会标明断点，采集日志继续保留。', flush=True)
+    if opts.optimize_stairs:
+        print('保存时自动整理：局部退回再前进的小段＋最多 2 厘米平滑；保留平台转弯、楼梯高度与原始录制。', flush=True)
     print(f'实时采集记录：{journal.path}（每帧写入，包含原始位姿和地图复核结果）。', flush=True)
     try:
         while rclpy.ok():
@@ -108,7 +114,7 @@ def main():
             label = capture.step(state, now, ros_now)
             if before == 0 and recorder.positions:
                 print('录制已开始：现在用遥控器走新路线，沿途自动连续采样，无需点位。', flush=True)
-            if not recorder.positions and now-started > 90.:
+            if not opts.resilient and not recorder.positions and now-started > 90.:
                 raise ValueError('等待初始化超过 90 秒：'+label)
             if capture.anchor is not None and capture.map_warning != last_audit_warning:
                 journal.write(kind='map_audit', warning=capture.map_warning or None,
@@ -122,10 +128,28 @@ def main():
                 if command == '':
                     raise ValueError('输入终端已断开，取消录制')
                 if command.strip().lower() == 'q':
-                    replay = capture.save(destination)
+                    try:
+                        replay = capture.save(destination, optimize_stairs=opts.optimize_stairs)
+                    except ValueError as exc:
+                        if not opts.resilient:
+                            raise
+                        print('尚不能保存完整复走路线：'+str(exc)+'。记录仍保留，程序未退出；可继续采集或 Ctrl+C 结束。', flush=True)
+                        continue
                     saved = True
                     journal.write(kind='saved', destination=destination.name, length_m=replay.length_m)
                     print(f'新轨迹已保存：{destination.name}｜执行长度 {replay.length_m:.2f} 米｜合并短折返 {replay.small_backtracks_removed} 处。原地图未修改。', flush=True)
+                    if opts.optimize_stairs:
+                        report = json.loads(destination.read_text())['prepared_route']['report']
+                        print(f'优化报告｜{report["before_length_m"]:.2f} → {report["after_length_m"]:.2f} 米'
+                              f'｜新增合并回摆 {report["local_pockets_removed"]} 处'
+                              f'｜短缺段插值补齐 {len(report["source_gap_repairs"])} 处'
+                              f'｜最大平滑位移 {report["max_smoothing_shift_m"]*100:.1f} 厘米'
+                              f'｜采样 {report["point_count"]} 点。原始位姿与优化点分别保存在同一 JSON 中。', flush=True)
+                        for edit in report['edits']:
+                            print(f'  合并局部回摆：整理前 {edit["start_arc_m"]:.2f}–{edit["end_arc_m"]:.2f} 米。', flush=True)
+                        if report['remaining_sharp_turns']:
+                            print('  保留的急转弯（可能为平台真实转向，未直接拉直）：'+
+                                  ', '.join(f'{x["arc_m"]:.2f}m/{x["turn_deg"]:.0f}°' for x in report['remaining_sharp_turns']), flush=True)
                     print(f'沿途地图未确认 {capture.audit["map_unconfirmed_samples"]} 帧；路线按起点锚定的真实 LIO 保存，不代表全程地图匹配通过。自主复走仍需在线定位检查。', flush=True)
                     return
         raise RuntimeError('ROS 上下文已关闭，结束录制并保留采集记录')

@@ -24,6 +24,11 @@ def main():
         if alignment:
             print(f'录制坐标：起点地图锚定＋连续 LIO；沿途地图未确认 {alignment["map_unconfirmed_samples"]} 帧。'
                   '这不代替复走时的实时定位检查。', flush=True)
+        preparation = json.loads(args.route.read_text()).get('prepared_route')
+        if preparation:
+            report = preparation['report']
+            print(f'已校验保存的楼梯优化路线：{report["local_pockets_removed"]} 处局部回摆合并；'
+                  f'最大平滑位移 {report["max_smoothing_shift_m"]*100:.1f} 厘米。', flush=True)
     print(f'已生成连续复走路线：{replay.length_m:.2f} 米，{len(replay.points)} 个连续路径采样。', flush=True)
     print(f'局部短折返已合并：{replay.small_backtracks_removed} 处；'
           f'整理前 {replay.length_before_cleanup_m:.2f} 米 → 执行 {replay.length_m:.2f} 米。', flush=True)

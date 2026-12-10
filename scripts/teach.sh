@@ -3,8 +3,16 @@
 set -Eeuo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $# -eq 2 ]] || die 'Usage: bash scripts/teach.sh MAP_NAME NEW_ROUTE_NAME'
+[[ $# -ge 2 ]] || die 'Usage: bash scripts/teach.sh MAP_NAME NEW_ROUTE_NAME [--resilient] [--optimize-stairs]'
 map_name="$1"; route_name="$2"
+shift 2
+record_args=()
+for option in "$@"; do
+  case "$option" in
+    --resilient|--optimize-stairs) record_args+=("$option") ;;
+    *) die "Unknown recording option: $option" ;;
+  esac
+done
 for name in "$map_name" "$route_name"; do
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Invalid map/route name.'
 done
@@ -47,5 +55,5 @@ docker run --rm -it --name louti-teach --label io.louti.project=shan504/louti \
   --mount "type=bind,src=$map,dst=/patrol-map,readonly" \
   --entrypoint /bin/bash louti:patrol /project-code/docker/elevator-entrypoint.sh \
   flock -n /runtime/navigation.lock python3 -u /project-code/scripts/teach_route.py \
-  --map /patrol-map --output "/runtime/patrol/taught/$route_name.json"
+  --map /patrol-map --output "/runtime/patrol/taught/$route_name.json" "${record_args[@]}"
 printf '保存完成。返回原起点和朝向后执行：bash scripts/replay.sh restart %s --route %s --supervised-no-collision\n' "$map_name" "$route_name"

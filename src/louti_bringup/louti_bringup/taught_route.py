@@ -14,6 +14,7 @@ from .survey_replay import extract_survey_replay
 
 
 SCHEMA = 'louti-taught-route-v1'
+PREPARED_SCHEMA = 'louti-taught-route-v2'
 
 
 def recording_live_blocker(state, now, ros_now):
@@ -74,15 +75,28 @@ class TeachingCapture:
     Keeping one anchor also prevents per-scan ICP corrections from deforming
     the recorded geometry. This is not a claim of drift-free localization.
     """
-    def __init__(self, recorder):
+    def __init__(self, recorder, *, resilient=False):
         self.recorder = recorder
+        self.resilient = resilient
         self.anchor = None
         self.last_stamp = None
         self.warmup = None
         self.map_warning = ''
         self.audit = None
+        self.waiting_live = False
 
     def step(self, state, now, ros_now):
+        try:
+            return self._step(state, now, ros_now)
+        except ValueError as exc:
+            if not self.resilient:
+                raise
+            # A broken coordinate epoch must not be silently joined. Keep the
+            # process/journal alive so the operator retains all evidence.
+            self.recorder.fault = self.recorder.fault or str(exc)
+            return '录制连接待处理｜'+str(exc)+'；采集记录持续保留，请遥控停稳；不能跨断点生成完整路线'
+
+    def _step(self, state, now, ros_now):
         r = self.recorder
         if r.fault:
             raise ValueError(r.fault)
@@ -120,7 +134,11 @@ class TeachingCapture:
                 if not row.get('calibration_verified'):
                     r.fail('录制传感器标定不再有效')
             if live:
+                if self.resilient:
+                    self.waiting_live = True
+                    return '录制等待恢复｜'+live+'；请遥控停稳，恢复后自动检查连续性；已有记录保留'
                 r.fail(live+'；原始数据已保留，请用遥控停车')
+        self.waiting_live = False
         stamp, world = state['body_stamp'], state['body']
         if self.last_stamp is not None and stamp < self.last_stamp:
             r.fail('实时录制源时间倒序')
@@ -145,12 +163,14 @@ class TeachingCapture:
             return label+'｜地图复核未通过，按连续 LIO 记录；'+reason
         return label+'｜地图复核正常'
 
-    def save(self, destination):
-        return self.recorder.save(destination)
+    def save(self, destination, *, optimize_stairs=False):
+        if self.waiting_live:
+            raise ValueError('仍在等待有效实时位姿，终点尚未确认；恢复后再输入 q 保存')
+        return self.recorder.save(destination, optimize_stairs=optimize_stairs)
 
 
 def replay_from_record(map_object, data):
-    if (not isinstance(data, dict) or data.get('schema') != SCHEMA
+    if (not isinstance(data, dict) or data.get('schema') not in (SCHEMA, PREPARED_SCHEMA)
             or data.get('frame') != 'louti_map' or data.get('map_id') != map_object.map_id
             or data.get('complete') is not True or not data.get('session_id')):
         raise ValueError('新轨迹不完整或不属于这张地图；不会退回旧轨迹')
@@ -159,9 +179,13 @@ def replay_from_record(map_object, data):
     stamps = np.asarray(data.get('source_stamps'), dtype=float)
     if (points.ndim != 2 or points.shape[1] != 3 or not 3 <= len(points) <= 200000
             or quaternions.shape != (len(points), 4) or stamps.shape != (len(points),)
-            or not np.isfinite(stamps).all() or np.any(np.diff(stamps) <= 0.)
-            or np.any(np.diff(stamps) > .8)):
+            or not np.isfinite(stamps).all() or np.any(np.diff(stamps) <= 0.)):
         raise ValueError('新轨迹的位姿或时间连续性无效，不能跨过录制断点')
+    profile = data.get('capture_profile', 'strict')
+    if profile not in ('strict', 'resilient-v1'):
+        raise ValueError('未知录制连续性配置')
+    for index, dt in enumerate(np.diff(stamps)):
+        check_recording_gap(float(dt), float(np.linalg.norm(points[index+1]-points[index])), profile)
     provenance = data.get('recording_alignment')
     if provenance is not None:
         from .patrol_localization import checked_transform
@@ -176,7 +200,53 @@ def replay_from_record(map_object, data):
     check_start(map_object, points[0], quaternions[0])
     view = SimpleNamespace(trajectory=points, trajectory_quaternions=quaternions,
         metadata={'start_body_pose': {'position': points[0].tolist()}})
-    return extract_survey_replay(view)
+    replay = extract_survey_replay(view)
+    preparation = data.get('prepared_route')
+    if preparation is not None:
+        from .taught_optimization import optimize_stair_route, ALGORITHM
+        if not isinstance(preparation, dict) or preparation.get('algorithm') != ALGORITHM:
+            raise ValueError('未知新轨迹优化版本')
+        optimized, report = optimize_stair_route(replay)
+        report['source_gap_repairs'] = source_gap_report(data)
+        cached = np.asarray(preparation.get('points'), dtype=float)
+        if (cached.shape != optimized.points.shape or not np.isfinite(cached).all()
+                or not np.allclose(cached, optimized.points, atol=1e-9, rtol=0.)
+                or not reports_match(preparation.get('report'), report)):
+            raise ValueError('优化路线与原始录制不一致，请保留原文件重新检查')
+        return optimized
+    return replay
+
+
+def reports_match(saved, computed):
+    """Permit floating point roundoff between recording and replay machines."""
+    if isinstance(computed, dict):
+        return (isinstance(saved, dict) and saved.keys() == computed.keys()
+                and all(reports_match(saved[k], v) for k, v in computed.items()))
+    if isinstance(computed, list):
+        return (isinstance(saved, list) and len(saved) == len(computed)
+                and all(reports_match(a, b) for a, b in zip(saved, computed)))
+    if isinstance(computed, float):
+        return (type(saved) in (float, int) and math.isfinite(saved)
+                and math.isclose(saved, computed, abs_tol=1e-8, rel_tol=1e-10))
+    return type(saved) is type(computed) and saved == computed
+
+
+def source_gap_report(data):
+    """Only gaps already accepted by the recording continuity checks."""
+    points, stamps = data['positions'], data['source_stamps']
+    return [dict(after_frame=i, source_gap_sec=float(b-a),
+                 endpoint_distance_m=float(np.linalg.norm(np.asarray(points[i+1])-points[i])))
+            for i, (a, b) in enumerate(zip(stamps, stamps[1:])) if b-a > .8]
+
+
+def check_recording_gap(dt, distance, profile):
+    limit = 2. if profile == 'resilient-v1' else .8
+    if not 0. < dt <= limit:
+        raise ValueError(f'录制源时间中断或倒序（间隔 {dt:.3f}s，允许 {limit:g}s），不能补线跨过断点')
+    if distance > .35:
+        raise ValueError('录制位姿跳变超过 0.35 米，不能连接为路线')
+    if dt > .8 and distance > .15:
+        raise ValueError('恢复间隔内移动超过 15 厘米，不能确认漏采段形状；请保留记录')
 
 
 def load_replay_route(map_object, path=None):
@@ -200,7 +270,7 @@ def check_start(map_object, position, orientation):
 
 class TeachingRoute:
     """Accept only a contiguous, verified sequence; faults cannot be saved."""
-    def __init__(self, map_object, journal=None):
+    def __init__(self, map_object, journal=None, *, resilient=False):
         self.map = map_object
         self.journal = journal
         self.session = None
@@ -208,6 +278,7 @@ class TeachingRoute:
         self.length = 0.
         self.fault = None
         self.provenance = None
+        self.capture_profile = 'resilient-v1' if resilient else 'strict'
 
     def fail(self, reason):
         self.fault = self.fault or str(reason)
@@ -226,11 +297,11 @@ class TeachingRoute:
                 if session != self.session:
                     raise ValueError('录制期间里程计会话改变，不能拼接轨迹')
                 dt = stamp-self.stamps[-1]
-                if not 0. < dt <= .8:
-                    raise ValueError('录制源时间中断或倒序，不能补线跨过断点')
                 distance = float(np.linalg.norm(pose[:3, 3]-self.positions[-1]))
-                if distance > .35:
-                    raise ValueError('录制位姿跳变超过 0.35 米，不能连接为路线')
+                check_recording_gap(dt, distance, self.capture_profile)
+                if dt > .8 and self.journal is not None:
+                    self.journal.write(kind='bounded_receipt_gap', source_gap_sec=dt,
+                                       endpoint_distance_m=distance)
                 self.length += distance
             if len(self.positions) >= 200000:
                 raise ValueError('录制超过最大采样数，请分次录制')
@@ -244,15 +315,27 @@ class TeachingRoute:
             self.journal.write(kind='accepted', position=self.positions[-1],
                 orientation=self.orientations[-1], source_stamp=float(stamp), session_id=session)
 
-    def save(self, path):
+    def save(self, path, *, optimize_stairs=False):
         if self.fault:
             raise ValueError(self.fault)
         data = dict(schema=SCHEMA, frame='louti_map', map_id=self.map.map_id,
             session_id=self.session, complete=True, positions=self.positions,
             orientations=self.orientations, source_stamps=self.stamps)
+        if optimize_stairs or self.capture_profile != 'strict':
+            # An old checkout must reject the new profile, not silently ignore
+            # the prepared path and replay the raw backwards samples again.
+            data['schema'] = PREPARED_SCHEMA
         if self.provenance is not None:
             data['recording_alignment'] = self.provenance
+        if self.capture_profile != 'strict':
+            data['capture_profile'] = self.capture_profile
         replay = replay_from_record(self.map, data)
+        if optimize_stairs:
+            from .taught_optimization import optimize_stair_route, ALGORITHM
+            replay, report = optimize_stair_route(replay)
+            report['source_gap_repairs'] = source_gap_report(data)
+            data['prepared_route'] = dict(algorithm=ALGORITHM, points=replay.points.tolist(), report=report)
+            replay_from_record(self.map, data)  # Verify the same path used at replay startup.
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Publish the complete file atomically and exclusively. A partial write

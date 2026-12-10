@@ -277,7 +277,8 @@ with open(os.environ['CALL_LOG'],'a') as stream:
  'profile':os.environ.get('LOUTI_RUNTIME_PROFILE')})+'\\n')
 PY
 ''')
-        result = subprocess.run(['bash', str(self.root/'scripts/teach.sh'), 'saved_map', 'new_stairs'],
+        result = subprocess.run(['bash', str(self.root/'scripts/teach.sh'), 'saved_map', 'new_stairs',
+                                 '--resilient', '--optimize-stairs'],
             env=self.env, text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -289,6 +290,8 @@ PY
         self.assertIn('/project-code/scripts/teach_route.py', runs[1])
         self.assertIn('/runtime/patrol/taught/new_stairs.json', runs[1])
         self.assertIn('/runtime/navigation.lock', runs[1])
+        self.assertIn('--resilient', runs[1])
+        self.assertIn('--optimize-stairs', runs[1])
         for call in calls:
             self.assertNotIn('build', call['args'])
             self.assertNotIn('arm', call['args'])
