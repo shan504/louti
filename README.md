@@ -31,7 +31,7 @@ bash scripts/setup.sh
 
 镜像第一次会下载 Humble、固定版本源码并编译，网络或机载算力较慢时需要较长时间，建议测试前完成。可用 `LOUTI_BUILD_JOBS=1 scripts/louti build` 降低编译内存。不会自动安装 Docker、升级主机包或修改 `.bashrc`。
 
-已构建旧镜像且启动时出现 `imu stamp is in the future after fixed alignment`：更新仓库后可用 `docker build --network none -t louti:humble -f docker/Dockerfile.clock-fix .` 更新时钟模块。该补丁沿用本机现有室内镜像，不重新编译 C++，构建时会运行时钟回归测试；成功后用 `scripts/louti stop`、`scripts/louti start` 重建室内容器。时钟修复会开启新的建图会话，旧会话路线不能复用。
+已构建旧镜像且启动时出现 `imu stamp is in the future after fixed alignment` 或 `imu stamp is stale in ROS time`：更新仓库后可用 `docker build --network none -t louti:humble -f docker/Dockerfile.clock-fix .` 更新时钟模块。该补丁沿用本机现有室内镜像，不重新编译 C++，构建时会运行时钟回归测试；成功后用 `scripts/louti stop`、`scripts/louti start` 重建室内容器。启动阶段先丢弃驱动积压的旧包，等两路数据连续新鲜 1 秒后再输出；正常日志为 `Sensor startup settled`。源时间戳保持不变，10 秒不能就绪或运行后数据异常仍会锁定故障。时钟修复会开启新的建图会话，旧会话路线不能复用。
 
 然后只读复制现有硬件配置。`--livox-config` 必须替换成**当前实机驱动实际使用的 MID360S JSON 文件路径**，不能用本仓库示例 IP；网卡也使用实际连 Go2 的网卡。
 

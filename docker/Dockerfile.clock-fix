@@ -13,4 +13,4 @@ RUN /usr/local/bin/louti-entrypoint python3 -c \
     && /usr/local/bin/louti-entrypoint python3 -m unittest discover \
        -s /opt/louti/tests -p test_sensor_clock.py -v
 
-LABEL io.louti.clock-fix="preserve-driver-epoch-v1"
+LABEL io.louti.clock-fix="startup-drain-preserve-epoch-v2"

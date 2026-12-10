@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/louti_bringup"))
-from louti_bringup.sensor_clock import NS, Sample, SensorClock, aligned_message
+from louti_bringup.sensor_clock import NS, Sample, SensorClock, StartupSensorClock, aligned_message
 
 
 class SensorClockTests(unittest.TestCase):
@@ -227,6 +227,150 @@ class SensorClockTests(unittest.TestCase):
                        {"preinit_queue_size": 0}, {"timebase_tolerance_ns": -1}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SensorClock(**kwargs)
+
+
+class StartupSensorClockTests(unittest.TestCase):
+    ROS, SOURCE, MONO = SensorClockTests.ROS, SensorClockTests.SOURCE, SensorClockTests.MONO
+    packet = SensorClockTests.packet
+
+    def feed(self, clock, *, start=0, count=11, imu_age=2_000_000, lidar_age=180_000_000):
+        output = []
+        for i in range(count):
+            dt = start + i * 100_000_000
+            output.extend(clock.accept(self.packet("imu", dt=dt, source_dt=dt - imu_age)))
+            output.extend(clock.accept(self.packet("lidar", dt=dt, source_dt=dt - lidar_age)))
+        return output
+
+    def ready(self):
+        clock = StartupSensorClock()
+        self.assertTrue(self.feed(clock))
+        self.assertTrue(clock.active)
+        self.assertTrue(clock.healthy(self.ROS + NS, self.MONO + NS))
+        return clock
+
+    def test_stale_startup_imu_is_drained_before_fresh_streams_lock(self):
+        clock = StartupSensorClock()
+        self.assertEqual(clock.accept(self.packet("imu", source_dt=-3 * NS)), [])
+        self.assertEqual(clock.fault, "")
+        self.assertFalse(clock.healthy(self.ROS, self.MONO))
+        output = self.feed(clock, start=10_000_000)
+        self.assertTrue(output)
+        self.assertEqual(clock.offset_ns, 0)
+        self.assertEqual(clock.dropped["imu_stale"], 1)
+        self.assertTrue(all(row.stamp_ns == row.sample.source_ns for row in output))
+        clouds = [row for row in output if row.sample.stream == "lidar"]
+        self.assertEqual(len(clouds), 1)
+        self.assertEqual(clouds[0].timebase_ns, clouds[0].sample.timebase_ns)
+        self.assertEqual(clouds[0].stamp_ns, self.ROS + 830_000_000)
+
+    def test_no_output_or_valid_before_full_monotonic_warmup(self):
+        clock = StartupSensorClock()
+        self.assertEqual(self.feed(clock, count=10), [])
+        self.assertFalse(clock.active)
+        self.assertIsNone(clock.offset_ns)
+        self.assertFalse(clock.healthy(self.ROS + 999_000_000, self.MONO + 999_000_000))
+        self.assertTrue(self.feed(clock, start=NS, count=1))
+
+    def test_observed_live_age_ranges_pass_without_rebasing(self):
+        for imu_age, lidar_age in ((455_000, 154_107_000), (25_340_000, 402_314_000)):
+            with self.subTest(imu_age=imu_age, lidar_age=lidar_age):
+                clock = StartupSensorClock()
+                output = self.feed(clock, imu_age=imu_age, lidar_age=lidar_age)
+                self.assertTrue(output)
+                self.assertTrue(clock.healthy(self.ROS + NS, self.MONO + NS))
+                self.assertEqual(clock.offset_ns, 0)
+                self.assertEqual(clock.fault, "")
+                self.assertTrue(all(self.ROS + NS - row.stamp_ns <= 500_000_000 for row in output))
+
+    def test_release_only_latest_lidar_and_recent_imu_prefix_in_receipt_order(self):
+        clock = StartupSensorClock()
+        output = self.feed(clock)
+        clouds = [row for row in output if row.sample.stream == "lidar"]
+        imus = [row for row in output if row.sample.stream == "imu"]
+        self.assertEqual(len(clouds), 1)
+        self.assertEqual(clouds[0].sample.mono_ns, self.MONO + NS)
+        self.assertLessEqual(imus[0].stamp_ns, clouds[0].stamp_ns)
+        self.assertGreaterEqual(imus[-1].stamp_ns, clouds[0].stamp_ns)
+        self.assertTrue(all(self.ROS + NS - row.stamp_ns <= 500_000_000 for row in output))
+        self.assertEqual(clock.fault, "")
+
+    def test_future_duplicate_and_reordered_startup_samples_restart_window(self):
+        for source_dt, reason in ((NS, "future"), (498_000_000, "duplicate_or_reordered"),
+                                  (400_000_000, "duplicate_or_reordered")):
+            with self.subTest(reason=reason, source_dt=source_dt):
+                clock = StartupSensorClock()
+                self.assertEqual(self.feed(clock, count=6), [])
+                self.assertEqual(clock.accept(self.packet("imu", dt=550_000_000,
+                                                         source_dt=source_dt)), [])
+                self.assertIn("imu_" + reason, clock.dropped)
+                self.assertEqual(clock.fault, "")
+                self.assertEqual(self.feed(clock, start=600_000_000, count=10), [])
+                self.assertTrue(self.feed(clock, start=1_600_000_000, count=1))
+
+    def test_no_data_and_wrong_epoch_deadline_are_explicit_and_latched(self):
+        for native_epoch in (False, True):
+            with self.subTest(native_epoch=native_epoch):
+                clock = StartupSensorClock()
+                self.assertFalse(clock.healthy(self.ROS, self.MONO))
+                if native_epoch:
+                    for i in range(10):
+                        for stream in ("imu", "lidar"):
+                            self.assertEqual(clock.accept(Sample(
+                                stream, (12 + i) * NS, self.ROS + i * NS, self.MONO + i * NS,
+                                (12 + i) * NS if stream == "lidar" else None)), [])
+                self.assertFalse(clock.healthy(self.ROS + 10 * NS, self.MONO + 10 * NS))
+                self.assertIn("startup timed out after 10s", clock.fault)
+                self.assertIn("received=", clock.fault)
+                self.assertIn("last_age_sec=", clock.fault)
+                self.assertIn("epoch rebasing is unsupported", clock.fault)
+                self.assertEqual(self.feed(clock, start=11 * NS), [])
+
+    def test_both_stream_sample_minima_are_required(self):
+        clock = StartupSensorClock(startup_min_lidar=20)
+        self.assertEqual(self.feed(clock, count=19), [])
+        self.assertFalse(clock.active)
+        self.assertTrue(self.feed(clock, start=1_900_000_000, count=1))
+
+    def test_stream_gap_restarts_warmup_instead_of_publishing_stale_prefix(self):
+        clock = StartupSensorClock()
+        self.assertEqual(self.feed(clock, count=6), [])
+        self.assertFalse(clock.healthy(self.ROS + 1_100_000_000, self.MONO + 1_100_000_000))
+        self.assertIn("stream_gap", clock.dropped)
+        self.assertEqual(self.feed(clock, start=1_200_000_000, count=10), [])
+        self.assertTrue(self.feed(clock, start=2_200_000_000, count=1))
+
+    def test_clock_jump_is_latched_even_before_warmup(self):
+        clock = StartupSensorClock()
+        clock.accept(self.packet("imu", source_dt=-2_000_000))
+        self.assertEqual(clock.accept(self.packet("imu", dt=10_000_000, ros_dt=NS)), [])
+        self.assertIn("ROS clock jumped", clock.fault)
+        self.assertEqual(self.feed(clock, start=2 * NS), [])
+
+    def test_runtime_stale_and_duplicate_faults_remain_latched(self):
+        for kind in ("stale", "duplicate"):
+            with self.subTest(kind=kind):
+                clock = self.ready()
+                sample = (self.packet("lidar", dt=1_400_000_000, source_dt=850_000_000)
+                          if kind == "stale" else
+                          self.packet("imu", dt=1_010_000_000, source_dt=998_000_000))
+                self.assertEqual(clock.accept(sample), [])
+                self.assertIn("stale" if kind == "stale" else "reset", clock.fault)
+                self.assertEqual(self.feed(clock, start=2 * NS), [])
+                self.assertEqual(clock.offset_ns, 0)
+
+    def test_runtime_timeout_is_not_returned_to_warmup(self):
+        clock = self.ready()
+        self.assertFalse(clock.healthy(self.ROS + 1_600_000_000, self.MONO + 1_600_000_000))
+        self.assertIn("stale", clock.fault)
+        self.assertTrue(clock.active)
+        self.assertEqual(self.feed(clock, start=2 * NS), [])
+
+    def test_invalid_startup_parameters_rejected(self):
+        for kwargs in ({"startup_warmup_sec": 0}, {"startup_warmup_sec": float("nan")},
+                       {"startup_timeout_sec": 1.0}, {"startup_min_imu": 0},
+                       {"startup_min_lidar": 1.5}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                StartupSensorClock(**kwargs)
 
 
 if __name__ == "__main__":

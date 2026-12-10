@@ -6,8 +6,10 @@ first point, before scan accumulation and transport. Using its receipt time as
 an epoch anchor would therefore add that latency to later IMU stamps. Preserve
 the supplied ROS stamps and timebase with zero offset. A different sensor epoch
 is unsupported: fix the source clock instead of shifting a live mapping session.
-Any clock discontinuity or stale active stream latches a fault; restart the
-mapping session after fixing its cause. IMU values and point offsets are intact.
+Startup drains old packets without output until both streams remain fresh for a
+bounded settling interval. Once output starts, any clock discontinuity or stale
+active stream latches a fault; restart the mapping session after fixing its
+cause. IMU values and point offsets are intact.
 
 Core classes deliberately have no ROS dependency so timing failures can be tested
 without starting hardware or publishing movement.
@@ -208,6 +210,170 @@ class SensorClock:
         return fresh
 
 
+class StartupSensorClock:
+    """Drain startup backlog, then hand over once to the strict live clock.
+
+    This is a publication gate, not clock calibration. Source timestamps are
+    never moved. The strict SensorClock remains responsible for every packet
+    after the first publication, with no automatic recovery.
+    """
+
+    def __init__(self, *, startup_warmup_sec: float = 1.0,
+                 startup_timeout_sec: float = 10.0,
+                 startup_min_lidar: int = 3, startup_min_imu: int = 5,
+                 **clock_options):
+        if (not math.isfinite(startup_warmup_sec) or startup_warmup_sec <= 0 or
+                not math.isfinite(startup_timeout_sec) or
+                startup_timeout_sec <= startup_warmup_sec):
+            raise ValueError("Startup timeout must exceed a positive finite warmup")
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 1
+               for value in (startup_min_lidar, startup_min_imu)):
+            raise ValueError("Startup sample counts must be positive integers")
+        self._options = clock_options
+        self._guard = SensorClock(**clock_options)
+        self._active: SensorClock | None = None
+        self.warmup_ns = round(startup_warmup_sec * NS)
+        self.deadline_ns = round(startup_timeout_sec * NS)
+        self.minimum = {"lidar": startup_min_lidar, "imu": startup_min_imu}
+        self._started_ns: int | None = None
+        self._warmup_started_ns: int | None = None
+        self._last_source: dict[str, int] = {}
+        self._last_good: dict[str, Sample] = {}
+        self._imus: deque[Sample] = deque()
+        self._counts = {"lidar": 0, "imu": 0}
+        self.received = {"lidar": 0, "imu": 0}
+        self.dropped: dict[str, int] = {}
+        self.last_age_ns: dict[str, int] = {}
+
+    @property
+    def fault(self) -> str:
+        return self._guard.fault or (self._active.fault if self._active else "")
+
+    @property
+    def offset_ns(self) -> int | None:
+        return self._active.offset_ns if self._active else None
+
+    @property
+    def active(self) -> bool:
+        return self._active is not None
+
+    def _reset_window(self):
+        self._warmup_started_ns = None
+        self._last_good.clear()
+        self._imus.clear()
+        self._counts = {"lidar": 0, "imu": 0}
+
+    def _drop(self, reason: str):
+        self.dropped[reason] = self.dropped.get(reason, 0) + 1
+        self._reset_window()
+
+    def _tick(self, ros_ns: int, mono_ns: int) -> bool:
+        if not self._guard._check_clock(ros_ns, mono_ns):
+            return False
+        if self._started_ns is None:
+            self._started_ns = mono_ns
+        if mono_ns - self._started_ns >= self.deadline_ns:
+            ages = {name: round(value / NS, 6) for name, value in self.last_age_ns.items()}
+            return self._guard._fail(
+                f"Sensor startup timed out after {self.deadline_ns / NS:g}s; "
+                f"received={self.received}, dropped={self.dropped}, last_age_sec={ages}. "
+                "Need fresh advancing LiDAR/IMU stamps in the ROS epoch; "
+                "automatic epoch rebasing is unsupported")
+        # Incoming packets must each pass source-age checks. During settling,
+        # a previous scan aging while its successor arrives is not a source
+        # error; only a receipt gap breaks continuity. Handover rechecks the
+        # complete retained batch against the current ROS time.
+        if any(mono_ns - item.mono_ns > self._guard.timeout_ns
+               for item in self._last_good.values()):
+            self._drop("stream_gap")
+        return True
+
+    def accept(self, sample: Sample) -> list[AlignedSample]:
+        if self.fault:
+            return []
+        if self._active is not None:
+            return self._active.accept(sample)
+        if not self._tick(sample.ros_ns, sample.mono_ns):
+            return []
+        if sample.stream not in self.received:
+            self._guard._fail("Unknown sensor stream")
+            return []
+        self.received[sample.stream] += 1
+        age = sample.ros_ns - sample.source_ns
+        self.last_age_ns[sample.stream] = age
+        if sample.source_ns <= 0 or sample.source_ns // NS > 2_147_483_647:
+            self._drop(f"{sample.stream}_invalid_stamp")
+            return []
+        if (sample.stream == "lidar" and
+                (sample.timebase_ns is None or sample.timebase_ns <= 0 or
+                 abs(sample.timebase_ns - sample.source_ns) > self._guard.timebase_tolerance_ns)):
+            self._guard._fail("LiDAR timebase does not match first-point header stamp")
+            return []
+        if sample.stream == "imu" and sample.timebase_ns is not None:
+            self._guard._fail("IMU packet unexpectedly has a LiDAR timebase")
+            return []
+        if age > self._guard.max_age_ns or age < -self._guard.max_future_ns:
+            self._drop(f"{sample.stream}_{'stale' if age > 0 else 'future'}")
+            return []
+        previous = self._last_source.get(sample.stream)
+        if previous is not None and sample.source_ns <= previous:
+            self._drop(f"{sample.stream}_duplicate_or_reordered")
+            return []
+        self._last_source[sample.stream] = sample.source_ns
+        self._last_good[sample.stream] = sample
+        self._counts[sample.stream] += 1
+        if sample.stream == "imu":
+            self._imus.append(sample)
+        while self._imus and (len(self._imus) > self._guard.queue_size or
+                              sample.ros_ns - self._imus[0].source_ns > self._guard.max_age_ns):
+            self._imus.popleft()
+        if set(self._last_good) != {"lidar", "imu"}:
+            return []
+        if self._warmup_started_ns is None:
+            self._warmup_started_ns = sample.mono_ns
+        if (sample.stream != "lidar" or
+                sample.mono_ns - self._warmup_started_ns < self.warmup_ns or
+                any(self._counts[name] < count for name, count in self.minimum.items())):
+            return []
+        return self._handover(sample.ros_ns, sample.mono_ns)
+
+    def _handover(self, ros_ns: int, mono_ns: int) -> list[AlignedSample]:
+        lidar = self._last_good["lidar"]
+        imus = list(self._imus)
+        before = [i for i, item in enumerate(imus) if item.source_ns <= lidar.source_ns]
+        if not before or imus[-1].source_ns < lidar.source_ns:
+            return []  # Wait for an IMU prefix spanning the latest scan start.
+        candidates = imus[before[-1]:] + [lidar]
+        if any(not -self._guard.max_future_ns <= ros_ns - item.source_ns <= self._guard.max_age_ns
+               for item in candidates):
+            self._drop("release_expired")
+            return []
+        # Replay receipt order into a fresh strict clock. Sorting by sensor
+        # stamp here would move its receipt clock backwards for delayed scans.
+        candidates.sort(key=lambda item: item.mono_ns)
+        strict = SensorClock(**self._options)
+        output = []
+        for item in candidates:
+            output.extend(strict.accept(item))
+            if strict.fault:
+                self._guard._fail("Startup handover failed: " + strict.fault)
+                return []
+        if not strict.healthy(ros_ns, mono_ns):
+            self._guard._fail("Startup handover failed: " + (strict.fault or "streams not fresh"))
+            return []
+        self._active = strict
+        self._reset_window()
+        return output
+
+    def healthy(self, ros_ns: int, mono_ns: int) -> bool:
+        if self.fault:
+            return False
+        if self._active is not None:
+            return self._active.healthy(ros_ns, mono_ns)
+        self._tick(ros_ns, mono_ns)
+        return False
+
+
 def aligned_message(aligned: AlignedSample):
     """Copy stamp-bearing fields, sharing untouched sensor arrays read-only.
 
@@ -239,10 +405,12 @@ def main(args=None):
             super().__init__("louti_sensor_clock")
             defaults = {"max_age_sec": 0.5, "max_future_sec": 0.15,
                         "stream_timeout_sec": 0.5, "clock_jump_sec": 0.25,
-                        "preinit_queue_size": 256, "timebase_tolerance_ns": 1000}
+                        "preinit_queue_size": 256, "timebase_tolerance_ns": 1000,
+                        "startup_warmup_sec": 1.0, "startup_timeout_sec": 10.0,
+                        "startup_min_lidar": 3, "startup_min_imu": 5}
             params = {name: self.declare_parameter(name, value).value
                       for name, value in defaults.items()}
-            self.clock_alignment = SensorClock(**params)
+            self.clock_alignment = StartupSensorClock(**params)
             heartbeat_hz = float(self.declare_parameter("heartbeat_hz", 10.0).value)
             if not math.isfinite(heartbeat_hz) or heartbeat_hz <= 0:
                 raise ValueError("heartbeat_hz must be positive and finite")
@@ -259,6 +427,7 @@ def main(args=None):
             self.create_timer(1.0 / heartbeat_hz, self.heartbeat)
             self.reported_fault = ""
             self.status.publish(Bool(data=False))
+            self.get_logger().info("Waiting for fresh LiDAR/IMU startup data; sensor output is gated")
 
         def receive(self, stream, msg):
             now_ros = self.get_clock().now().nanoseconds
@@ -266,8 +435,11 @@ def main(args=None):
             stamp = msg.header.stamp.sec * NS + msg.header.stamp.nanosec
             sample = Sample(stream, stamp, now_ros, now_mono,
                             msg.timebase if stream == "lidar" else None, msg)
+            was_active = self.clock_alignment.active
             for aligned in self.clock_alignment.accept(sample):
                 self.outputs[aligned.sample.stream].publish(aligned_message(aligned))
+            if not was_active and self.clock_alignment.active:
+                self.get_logger().info("Sensor startup settled; preserving source timestamps with zero offset")
             if self.clock_alignment.fault:
                 self.report_fault()
 
