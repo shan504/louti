@@ -156,6 +156,24 @@ def load_gate_without_ros():
 
 
 class GateWiringTests(unittest.TestCase):
+    def test_status_samples_time_after_actuation_so_fresh_publish_age_is_positive(self):
+        from louti_bringup.motion_feedback import MotionFeedback
+        import json
+        self.node.parameters = {'max_vx': .3}
+        self.node.graph_conflict = ''
+        self.node.armed_pub, self.node.status_pub = Mock(), Mock()
+        self.node.measured_speed = self.node.measured_speed_at = None
+        self.node.motion_feedback = MotionFeedback()
+        self.node.motion_feedback.sent(1, 1008, (.3, 0., 0.), 10.0005)
+        method = type(self.node).publish_status
+        with patch('time.monotonic', return_value=10.001), patch.dict(method.__globals__,
+                {'String':lambda **kw: NS(**kw), 'Bool':lambda **kw: NS(**kw)}):
+            method(self.node, 10.)
+        status = json.loads(self.node.status_pub.publish.call_args.args[0].data)
+        self.assertAlmostEqual(status['api_sent_age_sec'], .0005)
+        self.assertEqual(status['api_sent_command'], [.3, 0., 0.])
+        self.assertEqual(status['max_vx'], .3)
+
     def setUp(self):
         gate_type=load_gate_without_ros()
         self.node=gate_type.__new__(gate_type)

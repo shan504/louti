@@ -17,7 +17,7 @@ from uuid import uuid4
 import numpy as np
 import yaml
 
-from .configuration import robot_config
+from .configuration import robot_config, motion_profile
 from .sensor_timing import sensor_timing, odometry_problem
 from .geometry import transform, matrix_quaternion
 from .patrol_map import PatrolMap
@@ -88,8 +88,8 @@ def main(args=None):
             super().__init__('louti_patrol_mission')
             self.map = PatrolMap(self.declare_parameter('map_dir', options.map_dir).value)
             self.config_file = self.declare_parameter('config_file', options.config).value
-            self.cfg = robot_config(self.config_file)
             self.execution_mode = options.execution_mode
+            self.cfg = motion_profile(robot_config(self.config_file), self.execution_mode)
             self.timing = sensor_timing(self.execution_mode)
             self.runtime = Path(self.declare_parameter('runtime_dir', options.runtime_dir).value)
             self.queue_directory = self.runtime/'queues'/self.map.map_id
@@ -128,6 +128,8 @@ def main(args=None):
             self.last_tick = time.monotonic()
             self.last_progress_pose = None
             self.last_progress_at = self.last_tick
+            self.last_progress_warning_at = -math.inf
+            self.progress_warning = ''
             self.last_status_at = -math.inf
             self.persist_after = -math.inf
             self.lock_generation = None
@@ -663,6 +665,7 @@ def main(args=None):
                             self.mission.activate()
                             self.forward_after = now
                             self.last_progress_pose, self.last_progress_at = self.pose.copy(), now
+                            self.progress_warning, self.last_progress_warning_at = '', -math.inf
                         elif now-self.arm_accepted_at > 1.:
                             self.fail('未收到运动门控使能确认')
                 command, enabled, disarm = (0., 0., 0.), False, False
@@ -679,23 +682,8 @@ def main(args=None):
                             replay_ready and self.replay_status.get('completed') is True)
                     if previous_phase == 'aligning' and self.mission.phase == 'running':
                         self.forward_after = now
-                    if self.last_progress_pose is not None:
-                        displacement = np.linalg.norm(self.pose[:3, 3]-self.last_progress_pose[:3, 3])
-                        yaw_change = abs(angle(yaw-math.atan2(self.last_progress_pose[1, 0], self.last_progress_pose[0, 0])))
-                        if displacement > .03 or yaw_change > .05 or self.mission.index != previous_index:
-                            self.last_progress_pose, self.last_progress_at = self.pose.copy(), now
-                        elif now-self.last_progress_at > 30.:
-                            details = dict(follower=self.replay_status.get('command'),
-                                gate_input=self.gate_status.get('command_input'),
-                                api_sent=self.gate_status.get('api_sent_command'),
-                                api_age=self.gate_status.get('api_sent_age_sec'),
-                                sport_api=self.gate_status.get('api_response_id'),
-                                sport_code=self.gate_status.get('api_response_code'),
-                                sport_response_age=self.gate_status.get('api_response_age_sec'),
-                                tracking=self.replay_status.get('tracking'))
-                            self.fail('30 秒没有有效前进或转向，已暂停；停止前控制快照：'+
-                                      json.dumps(details, ensure_ascii=False))
-                            command, enabled, disarm = (0., 0., 0.), False, True
+                    if self.observe_progress(now, yaw, previous_index):
+                        command, enabled, disarm = (0., 0., 0.), False, True
                 if disarm:
                     self.request_disarm()
                     self.stop_scan()
@@ -721,6 +709,34 @@ def main(args=None):
                 self.get_logger().error('巡检已停止：'+str(exc))
                 self.fail('巡检处理错误：'+str(exc))
                 self.publish_status()
+
+        def observe_progress(self, now, yaw, previous_index):
+            """Replay stagnation is diagnostic only, never a mission deadline."""
+            if self.mission.phase not in ('running', 'aligning') or self.last_progress_pose is None:
+                return False
+            displacement = np.linalg.norm(self.pose[:3, 3]-self.last_progress_pose[:3, 3])
+            yaw_change = abs(angle(yaw-math.atan2(self.last_progress_pose[1, 0], self.last_progress_pose[0, 0])))
+            if displacement > .03 or yaw_change > .05 or self.mission.index != previous_index:
+                self.last_progress_pose, self.last_progress_at = self.pose.copy(), now
+                self.progress_warning, self.last_progress_warning_at = '', -math.inf
+                return False
+            elapsed = now-self.last_progress_at
+            if self.execution_mode == 'replay':
+                if elapsed >= 10. and now-self.last_progress_warning_at >= 10.:
+                    self.progress_warning = (f'连续 {elapsed:.0f} 秒未观察到有效前进或转向；'
+                        '复走无进展时长只提示，不触发自动停止')
+                    self.get_logger().warning(self.progress_warning+'；速度下发/底盘回执：'+json.dumps({
+                        'api_sent': self.gate_status.get('api_sent_command'),
+                        'api_age': self.gate_status.get('api_sent_age_sec'),
+                        'sport_api': self.gate_status.get('api_response_id'),
+                        'sport_code': self.gate_status.get('api_response_code'),
+                        'measured_speed_mps': self.gate_status.get('measured_speed_mps')}, ensure_ascii=False))
+                    self.last_progress_warning_at = now
+                return False
+            if elapsed > 30.:
+                self.fail('30 秒没有有效前进或转向，已暂停，请检查路线与障碍')
+                return True
+            return False
 
         def persist(self):
             try:
@@ -750,6 +766,10 @@ def main(args=None):
                                               if self.pose is not None else None),
                          odom_receipt_age_sec=(now-self.pose_rx if self.pose is not None else None),
                          execution_mode=self.execution_mode,
+                         cruise_speed_mps=self.cfg['max_vx'],
+                         no_progress_timeout_sec=None if self.execution_mode == 'replay' else 30.,
+                         progress_warning=(getattr(self, 'progress_warning', '')
+                                           if self.mission.phase in ('running', 'aligning') else ''),
                          replay_length_m=self.replay.length_m if self.replay is not None else None,
                          replay_ready=self.replay_ready(now)[0] if self.replay is not None else None,
                          replay_status=self.replay_status if self.replay is not None else None,

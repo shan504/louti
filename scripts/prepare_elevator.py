@@ -170,7 +170,7 @@ def main():
     print('Prepared independent Elevator-LIO configuration: ' + str(output))
     print('Mount it at share/lio/yaml; config_path=root_config.yaml.')
     if args.profile == 'replay':
-        print('Replay profile: 10 Hz live LiDAR; no PCD/map accumulation or file logs; source timestamps unchanged. Replay source-age budgets: odometry 0.50s, cloud 0.70s.')
+        print('Replay profile: 10 Hz live LiDAR; no PCD/map accumulation or file logs; source timestamps unchanged. Replay source-age budgets: odometry 0.70s, cloud 0.90s.')
     else:
         print('Mount this run\'s map/log folders at source lio/PCD and lio/temp; preserve graceful shutdown for PCD saving.')
 

@@ -12,7 +12,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
-from louti_bringup.patrol_mission_core import CommandFeedback, Goal, Mission
+from louti_bringup.patrol_mission_core import CommandFeedback, Goal, Mission, angle
 from louti_bringup.patrol_mission import plan_saved_route, prepare_saved_replay
 from louti_bringup.sensor_timing import sensor_timing, odometry_problem
 
@@ -61,6 +61,28 @@ class SavedRouteWorkerTests(unittest.TestCase):
 
 
 class ContinuousReplayTests(unittest.TestCase):
+    def test_stationary_replay_has_no_elapsed_time_fault_and_progress_clears_warning(self):
+        messages, faults = [], []
+        node = SimpleNamespace(mission=SimpleNamespace(phase='running', index=0),
+            execution_mode='replay', pose=np.eye(4), last_progress_pose=np.eye(4),
+            last_progress_at=0., last_progress_warning_at=-math.inf, progress_warning='',
+            gate_status={}, fail=faults.append,
+            get_logger=lambda: SimpleNamespace(warning=messages.append))
+        observe = node_method('observe_progress', {'np':np, 'math':math, 'angle':angle, 'json':json})
+        for t in (1., 10., 10.1, 29., 30., 31., 120., 3600.):
+            self.assertFalse(observe(node, t, 0., 0))
+            self.assertEqual(node.mission.phase, 'running')
+        self.assertFalse(faults)
+        self.assertTrue(messages)
+        self.assertIn('只提示', messages[-1])
+        node.pose[0, 3] = .05
+        self.assertFalse(observe(node, 3600.1, 0., 0))
+        self.assertEqual(node.progress_warning, '')
+        self.assertEqual(node.last_progress_at, 3600.1)
+        node.execution_mode = 'patrol'
+        self.assertTrue(observe(node, 3631., 0., 0))
+        self.assertEqual(len(faults), 1)
+
     def make_mission(self, path):
         mission = Mission('survey-map', continuous=True)
         mission.add('survey-map', {'floor_id':'floor_2', 'position':path[-1].tolist(), 'yaw':math.pi})

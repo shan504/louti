@@ -224,6 +224,9 @@ class ControlGate(Node):
                                   (action.vx, action.vy, action.yaw), time.monotonic())
 
     def publish_status(self, now):
+        # on_timer's timestamp precedes publish_actuation. Sample after that
+        # publication so a fresh request cannot acquire a negative age.
+        now = time.monotonic()
         self.last_status = now
         block = self.gate.blocking_reason(now, self.graph_conflict)
         self.armed_pub.publish(Bool(data=self.gate.armed))
@@ -236,6 +239,7 @@ class ControlGate(Node):
             "command_input_age_sec": now-self.gate.command[0] if self.gate.command else None,
             "measured_speed_mps": self.measured_speed,
             "measured_speed_age_sec": now-self.measured_speed_at if self.measured_speed_at is not None else None,
+            "max_vx": self.parameters["max_vx"],
             **self.motion_feedback.status(now),
         }, ensure_ascii=False)))
 

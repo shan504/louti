@@ -187,6 +187,12 @@ class PatrolConsole:
             planned = command_text(replay.get('command')) if self.fresh('replay', now) else '过期/未收到'
             received = command_text(gate.get('command_input')) if self.fresh('gate', now) else '过期/未收到'
             sent_age = gate.get('api_sent_age_sec')
+            # Older gates sampled status time just before publishing a request;
+            # tolerate only that <10 ms diagnostic skew, never sensor timestamps.
+            if isinstance(sent_age, (int, float)) and -.01 <= sent_age < 0.:
+                sent_age = 0.
+            if isinstance(sent_age, (int, float)):
+                sent_age += self.age('gate', now) or 0.
             sent = (command_text(gate.get('api_sent_command'))
                     if self.fresh('gate', now) and isinstance(sent_age, (int, float)) and 0 <= sent_age <= .5
                     else '过期/未下发')
@@ -198,6 +204,10 @@ class PatrolConsole:
                      if self.fresh('gate', now) and isinstance(reply_age, (int, float)) and 0 <= reply_age <= 2.
                      else '未收到新鲜的匹配回执')
             line += f'｜速度链 跟随[{planned}] → 门控输入[{received}] → 接口发布[{sent}]；实测 {measured}；Sport {reply}'
+            if mission.get('no_progress_timeout_sec', 30.) is None:
+                line += '｜无进展自动停止：关闭'
+            if mission.get('progress_warning') and self.fresh('mission', now):
+                line += '｜'+clean(mission['progress_warning'])
         return line
 
 

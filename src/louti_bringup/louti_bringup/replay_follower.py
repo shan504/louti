@@ -13,7 +13,7 @@ import time
 import numpy as np
 import yaml
 
-from .configuration import robot_config, patrol_collision_radius
+from .configuration import robot_config, patrol_collision_radius, motion_profile
 from .sensor_timing import sensor_timing, odometry_problem
 from .patrol_localization import cloud_header
 from .survey_follower import ObstacleCloud, SurveyFollower
@@ -51,7 +51,7 @@ def main(args=None):
     if (not isinstance(route, dict) or route.get('schema') != 1 or route.get('frame') != 'louti_world'
             or not isinstance(route.get('session_id'), str) or not route['session_id']):
         raise ValueError('回放路线必须属于明确的当前 LIO 会话')
-    cfg = robot_config(options.config)
+    cfg = motion_profile(robot_config(options.config), 'replay')
     timing = sensor_timing('replay')
     radius = patrol_collision_radius(route)
     physical_radius = float(route.get('footprint_radius_m', .22))
@@ -96,6 +96,7 @@ def main(args=None):
             self.create_timer(.05, self.tick)
             self.get_logger().info('REPLAY_NOISE_V1: <=8 connected points at 6cm; '
                 'zero during confirmation, fresh clear scan releases, repeat obstacle stops')
+            self.get_logger().info(f'复走巡航上限 {core.max_speed:.2f} m/s；转弯和终点按需减速')
 
         def ros_now(self):
             return self.get_clock().now().nanoseconds*1e-9

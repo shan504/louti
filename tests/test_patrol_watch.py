@@ -92,6 +92,17 @@ class PatrolWatchTests(unittest.TestCase):
         self.assertNotIn('接口发布[vx=0.150', expired)
         self.assertNotIn('code=3100', expired)
 
+    def test_old_gate_submillisecond_age_skew_is_not_reported_as_unsent(self):
+        state = watch.PatrolConsole()
+        state.update('mission', {'execution_mode':'replay', 'phase':'running',
+            'no_progress_timeout_sec':None}, 10.)
+        state.update('gate', {'api_sent_command':[.3, 0., 0.], 'api_sent_age_sec':-.000566}, 10.)
+        self.assertIn('接口发布[vx=0.300', state.heartbeat(10.1))
+        self.assertIn('无进展自动停止：关闭', state.heartbeat(10.1))
+        self.assertIn('接口发布[过期/未下发]', state.heartbeat(10.6))
+        state.update('gate', {'api_sent_command':[.3, 0., 0.], 'api_sent_age_sec':-.1}, 11.)
+        self.assertIn('接口发布[过期/未下发]', state.heartbeat(11.))
+
 
 if __name__ == '__main__':
     unittest.main()

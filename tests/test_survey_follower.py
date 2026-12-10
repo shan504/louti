@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
 from louti_bringup.survey_follower import ObstacleCloud, SurveyFollower
 from louti_bringup.replay_follower import cloud_xyz
+from louti_bringup.configuration import motion_profile
+from louti_bringup.safety import SafetyGate, Limits
 
 
 def clear_cloud(origin=(0., 0., .4)):
@@ -19,6 +21,34 @@ def clear_cloud(origin=(0., 0., .4)):
 
 
 class SurveyFollowerTests(unittest.TestCase):
+    def test_replay_thirty_cm_per_second_reaches_gate_and_deviation_is_allowed(self):
+        cfg = motion_profile({'max_vx':.2, 'corridor_radius_m':.2}, 'replay')
+        route = np.column_stack((np.linspace(0., 3., 31), np.zeros(31), np.full(31, .4)))
+        core = SurveyFollower(route, max_speed=cfg['max_vx'], corridor=cfg['corridor_radius_m'])
+        gate = SafetyGate(Limits(max_vx=cfg['max_vx']))
+        def refresh(t):
+            for name in gate.SENSOR_NAMES:
+                gate.update_sensor(name, t, True)
+        refresh(1.)
+        gate.update_command(1., 0., 0., 0.)
+        self.assertTrue(gate.arm(1.)[0])
+        cloud = clear_cloud()
+        for i in range(1, 101):
+            t = 1.+i*.05
+            result = core.tick(t, route[0], 0., cloud, enabled=True)
+            refresh(t)
+            gate.update_command(t, *result.command)
+            actuation = gate.step(t)
+        self.assertAlmostEqual(result.command[0], .3)
+        self.assertAlmostEqual(actuation.vx, .3)
+        # Tracking can correct a 25 cm lateral error without jumping route order.
+        core = SurveyFollower(route, corridor=cfg['corridor_radius_m'])
+        result = core.tick(1., [0., .25, .4], 0., clear_cloud(), enabled=True)
+        self.assertTrue(result.ready, result.reason)
+        result = core.tick(1.05, [0., .31, .4], 0., clear_cloud(), enabled=True)
+        self.assertFalse(result.ready)
+        self.assertEqual(result.command, (0., 0., 0.))
+
     def test_disabled_preflight_zero_then_continuous_motion_and_final_stop(self):
         points = np.column_stack((np.linspace(0., 1., 11), np.zeros(11), np.full(11, .4)))
         follower, cloud = SurveyFollower(points), clear_cloud()

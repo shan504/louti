@@ -14,6 +14,7 @@ from louti_bringup.body_settling import BodySettling
 from louti_bringup.patrol_localization import AlignmentTracker, SeedReceipt, operator_feedback
 from louti_bringup.safety import SafetyGate, Limits
 from louti_bringup.sensor_timing import sensor_timing, odometry_problem
+from louti_bringup.configuration import motion_profile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,7 +56,7 @@ class SensorTimingTests(unittest.TestCase):
             for profile in ('mapping', 'replay'):
                 def launch_config(name):
                     return SimpleNamespace(perform=lambda ctx: profile if name == 'runtime_profile' else 'unused')
-                namespace = dict(Path=Path, yaml=yaml, robot_config=lambda p: cfg,
+                namespace = dict(Path=Path, yaml=yaml, robot_config=lambda p: cfg, motion_profile=motion_profile,
                     sensor_timing=sensor_timing, LaunchConfiguration=launch_config,
                     driver_frequency=lambda p: 10., get_package_share_directory=lambda p: folder,
                     Node=lambda **kw: kw, RegisterEventHandler=lambda e: {},
@@ -67,6 +68,21 @@ class SensorTimingTests(unittest.TestCase):
                 gate = nodes['control_gate']['parameters'][0]
                 self.assertEqual((gate['odom_timeout_sec'], gate['cloud_timeout_sec']), (timing.odom, timing.cloud))
                 self.assertNotIn('cmd_timeout_sec', gate)
+                self.assertEqual(gate['max_vx'], .3 if profile == 'replay' else .2)
+
+    def test_replay_motion_profile_does_not_change_mapping_limits(self):
+        cfg = {'max_vx':.2, 'max_vy':.08, 'max_yaw':.35, 'corridor_radius_m':.2}
+        for profile in ('mapping', 'patrol'):
+            self.assertEqual(motion_profile(cfg, profile), cfg)
+        replay = motion_profile(cfg, 'replay')
+        self.assertEqual(replay['max_vx'], .3)
+        self.assertEqual(replay['corridor_radius_m'], .3)
+        self.assertEqual(cfg['max_vx'], .2)
+        self.assertEqual(cfg['corridor_radius_m'], .2)
+        for key in ('replay_max_vx', 'replay_corridor_radius_m'):
+            for value in (0., math.nan, math.inf, True, .51):
+                with self.assertRaises(ValueError):
+                    motion_profile(dict(cfg, **{key:value}), 'replay')
 
     def test_ten_hz_delayed_lio_stays_ready_but_dropped_stream_expires(self):
         timing = sensor_timing('replay')

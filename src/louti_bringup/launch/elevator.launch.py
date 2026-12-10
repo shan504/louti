@@ -9,7 +9,7 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from louti_bringup.configuration import robot_config
+from louti_bringup.configuration import robot_config, motion_profile
 from louti_bringup.sensor_timing import sensor_timing
 
 
@@ -23,8 +23,9 @@ def driver_frequency(runtime_path):
 
 
 def setup(context):
-    cfg = robot_config(LaunchConfiguration('config_file').perform(context))
-    timing = sensor_timing(LaunchConfiguration('runtime_profile').perform(context))
+    profile = LaunchConfiguration('runtime_profile').perform(context)
+    cfg = motion_profile(robot_config(LaunchConfiguration('config_file').perform(context)), profile)
+    timing = sensor_timing(profile)
     mapping = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
     mount = __import__('json').loads(Path(cfg['body_from_lidar_file']).read_text())
     frame = mount.get('child', mount.get('child_frame_id', '')).lstrip('/')

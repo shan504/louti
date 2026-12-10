@@ -4,6 +4,23 @@ from pathlib import Path
 import yaml
 
 
+def motion_profile(config, profile):
+    """Apply the indoor replay speed to both follower and actuator gate."""
+    if profile not in ('mapping', 'patrol', 'replay'):
+        raise ValueError('Unknown indoor motion profile')
+    result = dict(config)
+    if profile == 'replay':
+        speed = result.get('replay_max_vx', .30)
+        corridor = result.get('replay_corridor_radius_m', .30)
+        if type(speed) not in (int, float) or not math.isfinite(speed) or not 0 < speed <= .5:
+            raise ValueError('Invalid replay_max_vx')
+        result['max_vx'] = float(speed)
+        if type(corridor) not in (int, float) or not math.isfinite(corridor) or not .05 <= corridor <= .4:
+            raise ValueError('Invalid replay_corridor_radius_m')
+        result['corridor_radius_m'] = float(corridor)
+    return result
+
+
 def patrol_collision_radius(route):
     """Keep physical body clearance separate from additional obstacle padding."""
     keys = ('footprint_radius_m', 'obstacle_inflation_m')
