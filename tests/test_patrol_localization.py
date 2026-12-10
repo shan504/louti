@@ -75,6 +75,48 @@ class PatrolLocalizationTests(unittest.TestCase):
         self.assertGreater(result.matrix[2, 3], 2.7)
         self.assertGreater(result.condition_ratio, 1e-5)
 
+    def test_multifloor_target_budget_does_not_create_false_residual_failure(self):
+        # A correctly aligned upstairs scan in a multi-floor neighborhood.
+        # Re-decimating that neighborhood to 45k points makes its nearest-point
+        # distance exceed the 10 cm RMSE threshold despite correct geometry.
+        rng = np.random.default_rng(44)
+        planes = []
+        for z in (0., 3.5, 7., 10.5):
+            n = 140000
+            planes.append(np.column_stack((rng.uniform(-14.,14.,n),
+                rng.uniform(-11.,11.,n), np.full(n,z))))
+        for axis, value in ((0,-5.), (0,6.), (1,-4.), (1,5.)):
+            p = np.column_stack((rng.uniform(-14.,14.,70000),
+                rng.uniform(-11.,11.,70000), rng.uniform(0.,10.5,70000)))
+            p[:,axis] = value
+            planes.append(p)
+        cloud = np.vstack(planes)
+        body = np.eye(4); body[:3,3] = [0.,0.,3.9]
+        local = cloud[(cloud[:,2] > 3.4) & (cloud[:,2] < 6.5)
+                      & (np.linalg.norm(cloud-body[:3,3], axis=1) < 12.)]
+        scan = local[rng.choice(len(local),1400,False)]+rng.normal(0.,.008,(1400,3))
+        matcher = ICPMatcher(cloud)
+        result = matcher.align(scan, np.eye(4), body, tracking=True, deadline_sec=3.)
+        self.assertGreater(result.target_count, 45000)
+        self.assertLessEqual(result.map_index_count, 600000)
+        self.assertLessEqual(result.source_count, 6000)
+        self.assertTrue(result.accepted, result.reason)
+        self.assertGreater(result.fitness, .95)
+        self.assertLess(result.rmse, .06)
+        self.assertLess(result.correction_m, .01)
+        self.assertLess(result.correction_rad, .01)
+
+    def test_shared_map_index_keeps_local_radius_and_rejects_remote_seed(self):
+        near, remote = room(), room()+[40.,0.,0.]
+        matcher = ICPMatcher(np.vstack((near, remote)))
+        points, index = matcher._submap(np.zeros(3))
+        self.assertIs(points, matcher.points)
+        self.assertIs(index, matcher.tree)
+        self.assertFalse(matcher.local_mask[matcher.points[:,0] > 30.].any())
+        self.assertLess(matcher.local_count, len(matcher.points))
+        with self.assertRaisesRegex(ValueError, 'Too few saved map points'):
+            matcher._submap(np.array([80.,0.,0.]))
+
     def test_flat_floor_is_rejected_as_geometrically_underconstrained(self):
         x, y = np.meshgrid(np.linspace(-3, 3, 50), np.linspace(-3, 3, 50))
         points = np.column_stack((x.ravel(), y.ravel(), np.full(x.size, -.8)))
@@ -260,6 +302,45 @@ class PatrolLocalizationTests(unittest.TestCase):
         self.assertEqual(status['phase'], 'confirming')
         self.assertIn('1/3', status['reason'])
         self.assertTrue(status['registration_audit_stale'])
+
+    def test_upstairs_quality_failure_does_not_ask_to_return_to_start(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a'); tracker.set_seed(np.eye(4))
+        failed = Match(False, np.eye(4), 'Registration overlap or residual failed quality limits',
+                       fitness=.51, rmse=.11, correspondences=400)
+        inputs = dict(valid=False, body_present=True, live_valid=True,
+            cloud_age=.1, odom_age=.05, registration_running=True, last_match=failed,
+            initial_pose_mode='saved-start', initial_pose_source='saved_start')
+        # The same diagnostic has different instructions before and after a
+        # map alignment has actually been verified, regardless of live height.
+        tracker.accept(failed, 1., [0.,0.,0.])
+        self.assertIn('建图起点', operator_feedback(tracker, receipt, 1.1, **inputs)['reason'])
+        tracker.matrix, tracker.accepted_at = np.eye(4), 1.
+        tracker.accept(failed, 2., [1.,12.,3.4])
+        status = operator_feedback(tracker, receipt, 2.1, **inputs)
+        self.assertEqual(status['phase'], 'registration_rejected')
+        self.assertIn('当前位置', status['reason'])
+        self.assertNotIn('起点', status['reason'])
+        self.assertIn('51.0% < 55%', status['reason'])
+        self.assertIn('0.110 m > 0.100 m', status['reason'])
+        self.assertNotIn('对应点 400 <', status['reason'])
+        self.assertFalse(tracker.valid)
+
+    def test_tracking_correction_failure_reports_measured_correction(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a'); tracker.set_seed(np.eye(4))
+        tracker.matrix = np.eye(4)
+        failed = Match(False, np.eye(4), 'Registration correction exceeds seeded pose limits',
+                       correction_m=.24, correction_rad=np.deg2rad(4.))
+        tracker.accept(failed, 2., [1.,12.,3.4])
+        status = operator_feedback(tracker, receipt, 2.1, valid=False,
+            body_present=True, live_valid=True, cloud_age=.1, odom_age=.05,
+            registration_running=False, last_match=failed,
+            initial_pose_mode='saved-start', initial_pose_source='saved_start')
+        self.assertIn('0.240 m / 4.0°', status['reason'])
+        self.assertIn('跟踪范围', status['reason'])
+        self.assertNotIn('设置当前位置', status['reason'])
+        self.assertFalse(tracker.valid)
 
     def saved_start_fixture(self, **kwargs):
         angle = .35

@@ -26,8 +26,23 @@ MAP_FRAME = 'louti_map'
 WORLD_FRAME = 'louti_world'
 
 
-def operator_reason(reason):
+def operator_reason(reason, *, tracking=False):
     """Keep acceptance logic unchanged while making operator failures actionable."""
+    if tracking:
+        # A saved-start seed is used only once. After a verified alignment, a
+        # rejection concerns the current scan, not the robot's start placement.
+        current = {
+            'Insufficient scan/map overlap': '当前位置的扫描与旧地图重叠不足。',
+            'Insufficient robust correspondences': '当前位置的扫描与旧地图有效对应点不足。',
+            'Registration overlap or residual failed quality limits': '当前位置与旧地图的匹配质量未达标。',
+            'Registration correction exceeds seeded pose limits': '当前位置匹配要求的修正超过跟踪范围。',
+            'Too few saved map points near the initial pose': '当前位置附近的旧地图点不足。',
+            'Insufficient stable map surfaces for localization': '当前位置附近的稳定地图表面不足。',
+            'Map geometry is underconstrained; use a corner/landmark seed': '当前位置的地图结构不足以约束全部定位方向。',
+            'Registration uncertainty exceeds localization limits': '当前位置的地图匹配不确定性过高。',
+        }
+        if reason in current:
+            return current[reason]
     translations = {
         'Select a floor and set the initial robot pose': '尚未设置初始位置：选择机器狗当前所在楼层，再设置当前位置和朝向。',
         'New LIO session; set initial pose in saved map': '建图会话已更新，请在保存地图上重新设置机器狗当前位置和朝向。',
@@ -136,7 +151,9 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         phase, reason = 'matching', '已接受初始位姿，等待下一帧雷达启动地图匹配。'
     elif ((last_match is not None and not last_match.accepted)
           or detail == 'Frozen map alignment no longer agrees with current scan'):
-        phase, reason = 'registration_rejected', operator_reason(detail)
+        phase, reason = 'registration_rejected', operator_reason(detail, tracking=tracker.matrix is not None)
+        if last_match is not None and not last_match.accepted:
+            reason += match_failure_summary(last_match)
         if registration_running:
             reason += ' 正在重试匹配。'
     elif len(tracker.confirmations):
@@ -149,13 +166,15 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         phase, reason = 'registration_rejected', operator_reason(detail)
     if initial_pose_source == 'saved_start':
         if phase in ('matching', 'confirming'):
-            reason = '已自动采用该地图记录的起点位置和朝向。'+reason
+            reason = ('已自动采用该地图记录的起点位置和朝向。' if tracker.matrix is None
+                      else '正在复核当前位置与旧地图的对应关系。')+reason
         elif phase == 'waiting_lio':
             reason = ('等待新鲜有效的实时机身定位，恢复后自动使用保存起点初始化，无需点击初始位姿。'
                       if tracker.seed is None else
                       '已按保存起点初始化；等待新鲜有效的实时机身定位恢复，再继续核对地图定位。')
-        reason = reason.replace('请核对楼层、当前位置和箭头朝向', '请确认机器狗位于建图起点且朝向一致')
-        reason = reason.replace('请核对初始位置和朝向', '请确认机器狗位于建图起点且朝向一致')
+        if tracker.matrix is None:
+            reason = reason.replace('请核对楼层、当前位置和箭头朝向', '请确认机器狗位于建图起点且朝向一致')
+            reason = reason.replace('请核对初始位置和朝向', '请确认机器狗位于建图起点且朝向一致')
     return {
         'phase': phase, 'reason': reason, 'reason_detail': detail,
         'seed_present': tracker.seed is not None, 'seed_status': receipt.status,
@@ -318,35 +337,62 @@ class Match:
     fitness: float = 0.
     rmse: float = math.inf
     correspondences: int = 0
-    condition_ratio: float = 0.
+    condition_ratio: float = math.nan
     position_std_m: float = math.inf
     rotation_std_rad: float = math.inf
     source_count: int = 0
     target_count: int = 0
+    correction_m: float = math.nan
+    correction_rad: float = math.nan
+    map_index_count: int = 0
+
+
+def match_failure_summary(match):
+    """Report measurements already used by ICP, never infer missing metrics."""
+    if match.reason == 'Registration overlap or residual failed quality limits':
+        failed = []
+        if match.fitness < .55:
+            failed.append(f'重叠率 {match.fitness:.1%} < 55%')
+        if match.correspondences < 150:
+            failed.append(f'对应点 {match.correspondences} < 150')
+        if not math.isfinite(match.rmse) or match.rmse > .10:
+            failed.append(f'匹配误差 {match.rmse:.3f} m > 0.100 m' if math.isfinite(match.rmse)
+                          else '匹配误差不可用')
+        return ' 未通过：'+'；'.join(failed) if failed else ''
+    if match.reason == 'Registration correction exceeds seeded pose limits':
+        if math.isfinite(match.correction_m) and math.isfinite(match.correction_rad):
+            return f' 本次修正 {match.correction_m:.3f} m / {math.degrees(match.correction_rad):.1f}°。'
+    return ''
 
 
 class ICPMatcher:
-    """Local seeded registration; bounded 6k-source/45k-target work, no NxM array."""
-    def __init__(self, points, *, max_source=6000, max_target=45000):
+    """Local seeded queries on one bounded voxel map index; no NxM array.
+
+    Do not decimate a 16 m multi-floor neighborhood to 45k arbitrary points:
+    that creates holes and a sampling-dependent P2P residual even when the scan
+    is correctly aligned. The existing <=600k voxel index is already in memory.
+    Query it directly and admit correspondences only inside the local region.
+    """
+    def __init__(self, points, *, max_source=6000):
         self.points = bounded_voxels(points, .10, 600000)
         if len(self.points) < 150:
             raise ValueError('Saved map has too few finite localization points')
         self.tree = cKDTree(self.points)
-        self.max_source, self.max_target = int(max_source), int(max_target)
-        self.center, self.target, self.target_tree = None, None, None
+        self.max_source = int(max_source)
+        self.center = None
+        self.local_mask = np.zeros(len(self.points), dtype=bool)
+        self.local_count = 0
 
     def _submap(self, center):
         if self.center is None or np.linalg.norm(center-self.center) > 1.5:
             indexes = self.tree.query_ball_point(center, 16.)
             if len(indexes) < 150:
                 raise ValueError('Too few saved map points near the initial pose')
-            indexes = np.asarray(indexes, dtype=int)
-            if len(indexes) > self.max_target:
-                indexes = indexes[np.linspace(0, len(indexes)-1, self.max_target, dtype=int)]
-            self.target = self.points[indexes]
-            self.target_tree = cKDTree(self.target)
+            self.local_mask.fill(False)
+            self.local_mask[indexes] = True
+            self.local_count = len(indexes)
             self.center = center.copy()
-        return self.target, self.target_tree
+        return self.points, self.tree
 
     def align(self, world_points, guess, world_body, *, tracking=False, deadline_sec=1.2):
         started = time.monotonic()
@@ -362,7 +408,8 @@ class ICPMatcher:
                 raise ValueError('Too few current scan points')
             center = (guess @ world_body)[:3, 3]
             target, tree = self._submap(center)
-            result.target_count = len(target)
+            result.target_count = self.local_count
+            result.map_index_count = len(target)
             value = guess.copy()
             stages = ((.25, .65, 12), (.13, .30, 10), (.10, .18, 8))
             if tracking:
@@ -374,7 +421,7 @@ class ICPMatcher:
                         raise ValueError('Registration deadline exceeded')
                     mapped = apply_transform(stage_source, value)
                     distances, indexes = tree.query(mapped, k=1, workers=1)
-                    mask = distances < correspondence
+                    mask = (distances < correspondence) & self.local_mask[indexes]
                     if mask.sum() < 100 or mask.mean() < .25:
                         raise ValueError('Insufficient scan/map overlap')
                     # Trim the furthest fifth; dynamic returns cannot dominate.
@@ -389,14 +436,15 @@ class ICPMatcher:
                         break
             mapped = apply_transform(source, value)
             distances, indexes = tree.query(mapped, k=1, workers=1)
-            keep = distances < .18
+            keep = (distances < .18) & self.local_mask[indexes]
             result.matrix = checked_transform(value)
             result.fitness = float(keep.mean())
             result.correspondences = int(keep.sum())
             result.rmse = float(np.sqrt(np.mean(distances[keep]**2))) if keep.any() else math.inf
+            moved, angle = transform_difference(guess, value, world_body[:3, 3])
+            result.correction_m, result.correction_rad = moved, angle
             if result.fitness < .55 or result.correspondences < 150 or result.rmse > .10:
                 raise ValueError('Registration overlap or residual failed quality limits')
-            moved, angle = transform_difference(guess, value, world_body[:3, 3])
             if moved > (.20 if tracking else .85) or angle > math.radians(6 if tracking else 20):
                 raise ValueError('Registration correction exceeds seeded pose limits')
             # Compute point-to-plane information only as an observability test.
@@ -577,6 +625,8 @@ def main(args=None):
             super().__init__('louti_patrol_localizer')
             self.tracker = AlignmentTracker()
             self.matcher = ICPMatcher(archive.cloud)
+            self.get_logger().info('MAP_ICP_TARGET: 使用完整体素地图索引的 16 m 局部对应点，'
+                f'不再抽稀至 45000 点；索引 {len(self.matcher.points)} 点；RMSE 门限 0.100 m。')
             self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bounded_map_icp')
             self.future, self.job = None, None
             self.pending = None
@@ -750,7 +800,11 @@ def main(args=None):
                 'rotation_std_rad': finite(match.rotation_std_rad) if match else None,
                 'source_count': int(match.source_count) if match else None,
                 'target_count': int(match.target_count) if match else None,
+                'map_index_count': int(match.map_index_count) if match else None,
+                'target_search': 'full_voxel_index_local_radius',
                 'correspondences': int(match.correspondences) if match else None,
+                'correction_m': finite(match.correction_m) if match else None,
+                'correction_deg': finite(math.degrees(match.correction_rad)) if match else None,
             }, allow_nan=False)))
             if self.tracker.matrix is not None:
                 value = self.tracker.matrix
