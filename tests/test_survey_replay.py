@@ -1,4 +1,5 @@
 """Saved survey replay keeps travel order and stairs without a floor graph."""
+import json
 import math
 from pathlib import Path
 import sys
@@ -23,6 +24,67 @@ def survey(corners, samples=30, final_yaw=0.):
 
 
 class SurveyReplayTests(unittest.TestCase):
+    def test_actual_stair_entry_backtracks_removed_before_execution(self):
+        data = json.loads((Path(__file__).parent/'fixtures/stair_entry_turn_20261210.json').read_text())
+        source = np.asarray(data['points'])
+        saved = SimpleNamespace(trajectory=source.copy(),
+            trajectory_quaternions=np.tile([0., 0., 0., 1.], (len(source), 1)),
+            metadata={'start_body_pose': {'position': source[0].tolist()}})
+        replay = extract_survey_replay(saved)
+        self.assertEqual(replay.small_backtracks_removed, 1)
+        self.assertAlmostEqual(replay.length_before_cleanup_m-replay.length_m, .22778, places=4)
+        # The actual onward direction is west here. No eastward reversal remains
+        # in the executed geometry, including the three recorded wiggle points.
+        self.assertTrue(np.all(np.diff(replay.points[:, 0]) < 0.))
+        for point in source[7:10]:
+            self.assertGreater(np.min(np.linalg.norm(replay.points-point, axis=1)), .00001)
+        np.testing.assert_array_equal(saved.trajectory, source)
+        np.testing.assert_array_equal(replay.points[[0, -1]], source[[0, -1]])
+        # Every supplied rising stair sample survives at the same XYZ (the
+        # preceding 2 cm simplification only introduces rounding-level error).
+        for point in source[14:]:
+            self.assertLess(np.min(np.linalg.norm(replay.points-point, axis=1)), .00002)
+        self.assertLessEqual(np.max(np.linalg.norm(np.diff(replay.points, axis=0), axis=1)), .150001)
+
+    def test_multiple_small_flat_backtracks_become_forward_only(self):
+        saved = survey([[0, 0, .3], [.4, 0, .3], [.32, 0, .3],
+                        [.8, 0, .3], [.73, 0, .3], [1.3, 0, .3]])
+        for spacing in (.03, .15, .30):
+            with self.subTest(spacing=spacing):
+                replay = extract_survey_replay(saved, spacing=spacing)
+                self.assertEqual(replay.small_backtracks_removed, 2)
+                self.assertTrue(np.all(np.diff(replay.points[:, 0]) > 0.))
+                self.assertAlmostEqual(replay.length_m, 1.3)
+                self.assertLessEqual(np.max(np.linalg.norm(np.diff(replay.points, axis=0), axis=1)), spacing+1e-9)
+
+    def test_short_reverse_with_real_stair_height_is_not_flattened(self):
+        corners = [[0, 0, .3], [.4, 0, .3], [.32, 0, .47], [.8, 0, .47]]
+        replay = extract_survey_replay(survey(corners))
+        self.assertEqual(replay.small_backtracks_removed, 0)
+        self.assertAlmostEqual(replay.length_m, np.linalg.norm(np.diff(corners, axis=0), axis=1).sum())
+        for point in corners:
+            self.assertLess(np.min(np.linalg.norm(replay.points-point, axis=1)), .00001)
+
+    def test_lateral_detour_is_not_replaced_by_a_forward_chord(self):
+        corners = [[0, 0, .3], [.4, 0, .3], [.34, .16, .3], [.55, .16, .3], [.8, 0, .3]]
+        replay = extract_survey_replay(survey(corners))
+        self.assertEqual(replay.small_backtracks_removed, 0)
+        self.assertAlmostEqual(replay.length_m, np.linalg.norm(np.diff(corners, axis=0), axis=1).sum())
+
+    def test_short_final_return_without_forward_rejoin_is_preserved(self):
+        corners = [[0, 0, .3], [.5, 0, .3], [.42, 0, .3]]
+        replay = extract_survey_replay(survey(corners, final_yaw=math.pi))
+        self.assertEqual(replay.small_backtracks_removed, 0)
+        self.assertAlmostEqual(replay.length_m, .58)
+        np.testing.assert_array_equal(replay.points[-1], corners[-1])
+        self.assertAlmostEqual(replay.final_yaw, math.pi)
+
+    def test_unchanged_straight_does_not_gain_roundoff_samples(self):
+        replay = extract_survey_replay(survey([[0, 0, .3], [1.2, 0, .3]]), max_points=9)
+        self.assertEqual(replay.small_backtracks_removed, 0)
+        self.assertEqual(len(replay.points), 9)
+        self.assertAlmostEqual(replay.length_before_cleanup_m, replay.length_m)
+
     def test_stairs_keep_actual_body_xyz_corners_and_final_recorded_yaw(self):
         corners = [[-.209, -.04, -.2], [1., -.04, -.299], [2., -.04, 1.],
                    [2., 1., 1.], [1., 1., 3.46], [1., 2., 3.46]]

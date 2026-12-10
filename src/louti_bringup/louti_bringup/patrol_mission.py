@@ -104,7 +104,8 @@ def main(args=None):
                 floor = min(self.map.floors, key=lambda value: abs(value['body_z']-final[2]))
                 self.mission.add(self.map.map_id, dict(floor_id=floor['id'], position=final.tolist(),
                                                      yaw=self.replay.final_yaw))
-                self.mission.reason = f'已加载 {self.replay.length_m:.1f} 米连续建图轨迹；确认位于原起点后点击开始'
+                self.mission.reason = (f'已加载 {self.replay.length_m:.1f} 米连续复走路线；'
+                    f'已合并 {self.replay.small_backtracks_removed} 处局部短折返；确认位于原起点后点击开始')
             self.session = None
             self.pose = self.alignment = None
             self.pose_rx = self.alignment_rx = -math.inf

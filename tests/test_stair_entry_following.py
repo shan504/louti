@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -14,6 +15,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
 from louti_bringup.survey_follower import ObstacleCloud, SurveyFollower, angle
+from louti_bringup.survey_replay import extract_survey_replay
 
 DATA = json.loads((Path(__file__).parent/'fixtures/stair_entry_turn_20261210.json').read_text())
 
@@ -23,6 +25,30 @@ def core():
 
 
 class StairEntryFollowingTests(unittest.TestCase):
+    def test_generated_forward_geometry_guides_through_entry_without_turning_back(self):
+        source = np.asarray(DATA['points'])
+        saved = SimpleNamespace(trajectory=source,
+            trajectory_quaternions=np.tile([0., 0., 0., 1.], (len(source), 1)),
+            metadata={'start_body_pose': {'position': source[0].tolist()}})
+        replay = extract_survey_replay(saved)
+        follower = SurveyFollower(replay.points, max_speed=.3, corridor=.3, collision_check_enabled=False)
+        follower.started = True
+        follower.progress = float(follower.arc[5])
+        pose = follower.points[5].copy()
+        delta = follower.points[6]-pose
+        yaw = math.atan2(delta[1], delta[0])
+        for step in range(400):
+            result = follower.tick(1.+step*.05, pose, yaw, ObstacleCloud([pose], pose), enabled=True)
+            self.assertTrue(result.ready, result.reason)
+            self.assertLess(abs(follower.diagnostics['heading_error_rad']), math.pi/4)
+            self.assertGreater(result.command[0], 0.)
+            yaw = angle(yaw+result.command[2]*.05)
+            pose[:2] += result.command[0]*.05*np.array([math.cos(yaw), math.sin(yaw)])
+            if pose[0] < 3.98:
+                break
+        else:
+            self.fail('Cleaned stair-entry geometry did not advance to the rising section')
+
     def test_reported_stop_is_reproduced_by_old_carrot_and_resolved_by_nearby_prefix(self):
         sample = DATA['samples'][-1]
         follower = core()

@@ -2,6 +2,7 @@
 
 This module deliberately does not snap to floor cells or search the patrol graph.
 The source order is authoritative, including stair heights, loops and return legs.
+Only bounded local back-and-forth pockets are replaced by forward chords.
 It prepares geometry only; live localization and motion guards remain mandatory.
 """
 from dataclasses import dataclass
@@ -14,11 +15,64 @@ import numpy as np
 class SurveyReplay:
     points: np.ndarray
     final_yaw: float
-    # Indices of simplified vertices in the original survey, before resampling.
+    # Initial simplification vertices, before resampling/local backtrack cleanup.
     source_indices: np.ndarray
     length_m: float
     source_point_count: int
     simplification_tolerance_m: float
+    small_backtracks_removed: int = 0
+    length_before_cleanup_m: float = 0.
+
+
+def _forward_local_backtracks(points):
+    """Replace a small reverse-and-rejoin pocket, never a whole return leg.
+
+    Work on the bounded, resampled polyline so a long subsequent straight cannot
+    hide the first forward rejoin. Require consistent incoming/onward direction,
+    <=60 cm local arc, <=12 cm chord deviation, <=4 cm total height change and
+    <=2 cm vertical chord error. A normal corner, riser or larger detour remains.
+    Accepted pockets are disjoint: do not repeatedly simplify a replacement.
+    """
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+    kept, removed, i = [0], 0, 1
+    while i < len(points)-1:
+        kept.append(i)
+        incoming = points[i, :2]-points[kept[-2], :2]
+        norm = float(np.linalg.norm(incoming))
+        chosen = None
+        if norm >= .005:
+            forward = incoming/norm
+            if float((points[i+1, :2]-points[i, :2]) @ forward) < -1e-6:
+                for j in range(i+2, len(points)):
+                    if arc[j]-arc[i] > .60:
+                        break
+                    section = points[i:j+1]
+                    if np.ptp(section[:, 2]) > .04:
+                        break
+                    delta = points[j]-points[i]
+                    advance = float(delta[:2] @ forward)
+                    if advance < .02:
+                        continue
+                    # At the FIRST forward rejoin, accept or keep this pocket.
+                    # Never search past an invalid rejoin for a nicer shortcut.
+                    horizontal = float(np.linalg.norm(delta[:2]))
+                    square = float(delta @ delta)
+                    fraction = np.clip((section-points[i]) @ delta/square, 0., 1.)
+                    residual = section-(points[i]+fraction[:, None]*delta)
+                    if (advance/horizontal >= math.cos(math.pi/4)
+                            and np.max(np.linalg.norm(residual, axis=1)) <= .12
+                            and np.max(np.abs(residual[:, 2])) <= .02):
+                        chosen = j
+                    break
+        if chosen is None:
+            i += 1
+        else:
+            kept.append(chosen)
+            removed += 1
+            i = chosen+1
+    if kept[-1] != len(points)-1:
+        kept.append(len(points)-1)
+    return points[kept].copy(), removed
 
 
 def _ordered_vertices(points, tolerance, max_vertices):
@@ -70,8 +124,9 @@ def extract_survey_replay(map_object, *, spacing=.15, jitter_tolerance=.02,
     """Return an ordered, bounded 3-D replay of the saved BODY trajectory.
 
     Consecutive raw source gaps are checked *before* simplification. Every
-    retained chord stays within ``jitter_tolerance`` of its source section;
-    backwards travel beyond that tolerance is retained. The first and final
+    initially retained chord stays within ``jitter_tolerance`` of its source
+    section. Local backtrack cleanup has separate bounds documented above;
+    larger return legs remain in order. The first and final
     points are the exact saved source positions. Final yaw is the recorded last
     BODY orientation, not a guessed direction of the last segment.
     """
@@ -119,8 +174,21 @@ def extract_survey_replay(map_object, *, spacing=.15, jitter_tolerance=.02,
     result = [polyline[0].copy()]
     for first, last, count in zip(polyline[:-1], polyline[1:], subdivisions):
         result.extend(first+(last-first)*(number/int(count)) for number in range(1, int(count)+1))
-    result = np.asarray(result)
+    result, backtracks_removed = _forward_local_backtracks(np.asarray(result))
+    if backtracks_removed:
+        # A replacement can be longer than the requested spacing. Subdivide
+        # it again, retaining all surviving corners and exact endpoints. Avoid
+        # duplicating unchanged samples because of floating-point roundoff.
+        cleaned = [result[0].copy()]
+        for first, last in zip(result[:-1], result[1:]):
+            count = max(1, int(math.ceil(float(np.linalg.norm(last-first))/spacing-1e-10)))
+            cleaned.extend(first+(last-first)*(number/count) for number in range(1, count+1))
+        result = np.asarray(cleaned)
+    if len(result) > max_points:
+        raise ValueError('短折返整理后路线超过采样点数上限，未截断路线')
     result[0], result[-1] = saved_start, source[-1]
     qx, qy, qz, qw = quaternions[-1]/quaternion_norms[-1]
     final_yaw = math.atan2(2*(qw*qz+qx*qy), 1-2*(qy*qy+qz*qz))
-    return SurveyReplay(result, float(final_yaw), vertices, length, len(source), float(jitter_tolerance))
+    cleaned_length = float(np.linalg.norm(np.diff(result, axis=0), axis=1).sum())
+    return SurveyReplay(result, float(final_yaw), vertices, cleaned_length, len(source),
+                        float(jitter_tolerance), backtracks_removed, length)
