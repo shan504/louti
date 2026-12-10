@@ -4,6 +4,10 @@
 
 ## 当前入口：Elevator-LIO + SCAN-Planner
 
+### 按已有建图轨迹连续复走
+
+已建好图、每次放回原起点时，使用 `bash scripts/replay.sh start indoor_stairs_nav2cm`。自动加载原始三维 BODY 轨迹、轻量实时定位和整楼地图，启动后持续显示日志；明确点击原面板“开始巡检”或执行 `bash scripts/replay.sh run` 后才会运动。无需重新选楼层或目标，中间没有预设停留点，终点停车。此模式使用连续 Python 轨迹跟随器，经原运动门控执行；原 SCAN 多点入口保留。完整命令、暂停方式和限制见 [连续复走](docs/CONTINUOUS_REPLAY.md)，简化面板为 [foxglove_replay.json](visualization/foxglove_replay.json)。
+
 ### 保存地图后跨楼层巡检
 
 新增 `scripts/patrol.sh` 入口，直接导入已有 Elevator-LIO `runtime/elevator/run_*` 点云和轨迹，生成独立的室内地图版本。原始地图不覆盖，不要求重新示教。原 Go2 布局保留左侧全楼三维图，右侧增加一楼/二楼切换、二维位置与朝向点击；目标高度由所选楼层的实测地面和机身高度解析。跨楼层路径沿已采集的三维楼梯轨迹连接，不按上下楼层相同 XY 直连。

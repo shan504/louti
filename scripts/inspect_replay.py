@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Validate the complete saved map and continuous replay, without ROS or writes."""
+import argparse
+from pathlib import Path
+
+from louti_bringup.patrol_map import PatrolMap
+from louti_bringup.survey_replay import extract_survey_replay
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('map_directory', type=Path)
+    args = parser.parse_args()
+    # Mission startup uses PatrolMap too. Validate its schema, all arrays,
+    # indices and identity *before* replay.sh stops the existing live session.
+    # This loads existing graph data only; extraction does not search or snap it.
+    saved = PatrolMap(args.map_directory)
+    replay = extract_survey_replay(saved)
+    print(f'已读取原始建图轨迹：{replay.length_m:.2f} 米，{len(replay.points)} 个连续路径采样。', flush=True)
+    print(f'起点 XYZ：{replay.points[0].round(3).tolist()}；终点 XYZ：{replay.points[-1].round(3).tolist()}。', flush=True)
+    print('保留原始先后顺序与楼梯高度，中间不设停留点；此检查未启动运动。', flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Follow the actual indoor survey; preparation never requests motion.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+owned() {
+  [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$1")" == shan504/louti ]] \
+    || die "$1 does not belong to this indoor project."
+}
+[[ $# -ge 1 ]] || die 'Usage: replay.sh start MAP [--detach] | restart MAP [--detach] | run | pause | cancel | logs | status | stop'
+action="$1"; shift
+docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the indoor runtime/bin on PATH.'
+export LOUTI_EXECUTION_MODE=replay
+case "$action" in
+  start|restart)
+    [[ $# -ge 1 && $# -le 2 ]] || die 'Use start/restart MAP_NAME [--detach].'
+    map_name="$1"
+    [[ "$map_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Invalid indoor map name.'
+    [[ $# -ne 2 || "$2" == --detach ]] || die 'Only --detach is supported.'
+    map="$root/runtime/patrol/maps/$map_name"
+    [[ ! -L "$root/runtime" && ! -L "$map" && -s "$map/map.npz" && -s "$map/metadata.json" ]] \
+      || die 'Existing indoor map is missing; no running session was stopped.'
+    docker image inspect louti:patrol >/dev/null 2>&1 || die 'Existing louti:patrol image is required.'
+    docker image inspect louti:elevator >/dev/null 2>&1 || die 'Existing louti:elevator image is required.'
+    # Verify saved geometry offline before stopping a working session. No ROS
+    # graph, hardware network, map write or build is involved.
+    docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \
+      --mount "type=bind,src=$root,dst=/project-code,readonly" \
+      --mount "type=bind,src=$map,dst=/patrol-map,readonly" \
+      --entrypoint /bin/bash louti:patrol /project-code/docker/elevator-entrypoint.sh \
+      python3 /project-code/scripts/inspect_replay.py /patrol-map
+    switch=false
+    if docker inspect louti-patrol >/dev/null 2>&1; then
+      owned louti-patrol
+      existing_mode="$(docker inspect -f '{{index .Config.Labels "io.louti.execution"}}' louti-patrol)"
+      existing_map="$(docker inspect -f '{{index .Config.Labels "io.louti.map"}}' louti-patrol)"
+      [[ "$existing_mode" == replay && "$existing_map" == "$map_name" && "$action" == start ]] || switch=true
+    fi
+    if docker inspect louti-indoor >/dev/null 2>&1; then
+      owned louti-indoor
+      [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.backend"}}' louti-indoor)" == elevator ]] \
+        || die 'Stop the other indoor backend normally before switching to replay.'
+      profile="$(docker inspect -f '{{index .Config.Labels "io.louti.profile"}}' louti-indoor)"
+      [[ "$profile" == replay && "$action" == start ]] || switch=true
+    fi
+    # A fresh low-load LIO session removes accumulated old scans. Its new
+    # coordinate epoch is re-registered to the immutable saved map/start.
+    if [[ "$switch" == true || "$action" == restart ]]; then
+      bash "$root/scripts/patrol.sh" shutdown
+    fi
+    export LOUTI_RUNTIME_PROFILE=replay
+    exec bash "$root/scripts/patrol.sh" start "$@"
+    ;;
+  run|pause|cancel)
+    [[ $# -eq 0 ]] || die "$action takes no arguments."
+    owned louti-patrol
+    [[ "$(docker inspect -f '{{.State.Running}}' louti-patrol)" == true ]] || die 'Replay is not running.'
+    [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.execution"}}' louti-patrol)" == replay ]] \
+      || die 'This session is not saved-trajectory replay.'
+    command="$action"
+    [[ "$action" != run ]] || command=start
+    docker exec louti-patrol bash /project-code/docker/elevator-entrypoint.sh \
+      ros2 topic pub --once /louti/patrol/action std_msgs/msg/String "{data: $command}"
+    exec bash "$root/scripts/patrol.sh" logs
+    ;;
+  logs|status)
+    [[ $# -eq 0 ]] || die "$action takes no arguments."
+    exec bash "$root/scripts/patrol.sh" "$action"
+    ;;
+  stop)
+    [[ $# -eq 0 ]] || die 'stop takes no arguments.'
+    exec bash "$root/scripts/patrol.sh" shutdown
+    ;;
+  *) die "Unknown replay action: $action" ;;
+esac

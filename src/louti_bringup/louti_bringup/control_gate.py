@@ -11,7 +11,7 @@ import time
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -21,6 +21,7 @@ from std_srvs.srv import SetBool
 from unitree_api.msg import Request
 
 from .safety import Limits, SafetyGate, fresh_header
+from .sport_ownership import SportOwnership, request_fingerprint
 
 
 class ControlGate(Node):
@@ -56,6 +57,13 @@ class ControlGate(Node):
                 raise ValueError(f"{name} must be explicit")
 
         self.api_pub = self.create_publisher(Request, "/api/sport/request", 10)
+        self.sport_ownership = SportOwnership(time.monotonic())
+        # Best-effort requested QoS also matches native reliable publishers.
+        # A bounded, deeper queue observes all API traffic without decoding any
+        # point clouds or issuing probe requests to the physical robot.
+        self.api_observer = self.create_subscription(
+            Request, "/api/sport/request", self.on_sport_request,
+            QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.armed_pub = self.create_publisher(Bool, "/louti/armed", 10)
         self.status_pub = self.create_publisher(String, "/louti/gate_status", 10)
         self.create_subscription(Twist, "/louti/cmd_vel", self.on_command, 10)
@@ -124,7 +132,7 @@ class ControlGate(Node):
                                  msg.angular.z, valid)
 
     def check_graph(self):
-        """Naming is not ownership: refuse concurrent writers and duplicate gates."""
+        """Reject ROS competitors; monitor actual native DDS control requests."""
         try:
             if self.count_publishers("/cmd_vel"):
                 return "other /cmd_vel publisher exists; stop the farm/control stack first"
@@ -136,17 +144,38 @@ class ControlGate(Node):
             if sum(tuple(item) == own for item in nodes) != 1:
                 return "duplicate gate node or graph discovery incomplete"
             writers = self.get_publishers_info_by_topic("/api/sport/request")
-            if len(writers) != 1:
-                return "sport API must have exactly this gate as its only publisher"
-            writer = writers[0]
-            if (writer.node_name, writer.node_namespace) != own:
-                return "another sport API publisher owns the output"
-            if self.count_subscribers("/api/sport/request") < 1:
+            reason = self.sport_ownership.update_graph(writers, own, time.monotonic())
+            if reason:
+                return reason
+            # This gate now subscribes for observation; it is not the robot.
+            subscribers = self.get_subscriptions_info_by_topic("/api/sport/request")
+            if not any((s.node_name, s.node_namespace) != own for s in subscribers):
                 return "no robot sport API subscriber discovered"
             return ""
         except Exception as exc:
             self.get_logger().error(f"Graph check failed: {exc}")
             return "cannot verify exclusive command ownership"
+
+    def on_sport_request(self, msg, info=None):
+        now = time.monotonic()
+        # Humble's executor invokes callback(msg); its metadata contains only
+        # source/receipt timestamps, not publisher_gid. Correlate every field
+        # of an actually published request once, with a bounded expiry.
+        try:
+            fingerprint = request_fingerprint(msg)
+        except (TypeError, ValueError, AttributeError):
+            fingerprint = None
+        gid = info.get('publisher_gid') if isinstance(info, dict) else getattr(info, 'publisher_gid', None)
+        reason = self.sport_ownership.observe(
+            gid, msg.header.identity.api_id, now, fingerprint)
+        if reason:
+            self.graph_conflict = reason
+            self.gate.disarm(reason)
+            # An external stop/move/mode request revokes ownership immediately,
+            # without waiting for the next graph poll. Dry startup stays silent.
+            self.publish_actuation(self.gate.step(now, reason))
+            self.publish_status(now)
+            self.get_logger().warn(reason, throttle_duration_sec=2.0)
 
     def on_arm(self, request, response):
         if request.data:
@@ -174,6 +203,7 @@ class ControlGate(Node):
                                        allow_nan=False, separators=(",", ":"))
         else:
             raise ValueError("Unknown actuation")
+        self.sport_ownership.remember_own(request_fingerprint(req), time.monotonic())
         self.api_pub.publish(req)
 
     def publish_status(self, now):
@@ -184,6 +214,7 @@ class ControlGate(Node):
             "armed": self.gate.armed, "reason": self.gate.reason,
             "ready_to_arm": not self.gate.armed and not block and not self.gate.pending_stops,
             "blocking": block, "pending_stops": self.gate.pending_stops,
+            "sport_ownership": self.sport_ownership.status(),
         }, ensure_ascii=False)))
 
     def on_timer(self):

@@ -50,11 +50,14 @@ def operator_error_text(error):
 
 class OperatorSummary:
     """Readable UI state. Receipt freshness never authorizes robot movement."""
-    def __init__(self, selection):
+    def __init__(self, selection, replay=False):
         self.selection = selection
+        self.replay = bool(replay)
         self.streams = {}
         self.received = {}
         self.feedback = '等待定位状态；定位通过后，在右侧所选楼层的可通行地面添加巡检点。'
+        if self.replay:
+            self.feedback = '等待定位状态；定位通过后点击开始巡检，沿已保存轨迹连续行走。'
         self.feedback_number = 0
         self.command_sequence = -1
         self.seed_sequence = -1
@@ -95,7 +98,7 @@ class OperatorSummary:
                   'running': '正在巡检', 'aligning': '到点对齐朝向', 'paused': '已暂停',
                   'fault': '已停止：需要处理原因', 'completed': '巡检完成'}
         phase = phases.get(mission.get('phase'), str(mission.get('phase', '等待状态'))) if mission_fresh else '状态超时 / 未连接'
-        state = ['**点选：%s　｜　任务：%s**' % (selected, phase)]
+        state = ['**轨迹回放　｜　任务：%s**' % phase] if self.replay else ['**点选：%s　｜　任务：%s**' % (selected, phase)]
         if not localization_fresh:
             state.append('定位：状态未收到或已超时，不能启动')
         elif not localization.get('valid'):
@@ -121,7 +124,7 @@ class OperatorSummary:
             if clock is not None and not clock.get('ready'):
                 next_step = '[点击校准浏览器时间](http://192.168.1.230:8767)，完成后返回点位面板。'
             state.append('下一步：' + next_step)
-        goals = mission.get('goals', [])
+        goals = [] if self.replay else mission.get('goals', [])
         if not mission_fresh:
             queue = ['点位确认状态已超时；以下为最后收到的队列。'] if goals else ['等待巡检点位确认。']
         else:
@@ -137,9 +140,11 @@ class OperatorSummary:
                 queue.append('**%s**' % floor_view['error'])
             else:
                 queue.append('请点浅色可通行区域；灰色点云仅供观察。')
-        if not goals:
+        if not goals and not self.replay:
             queue.append('右侧地图选择“2D 位姿”，点位置并拖动朝向。')
             queue.append('添加成功后，这里和地图上会同时出现编号。')
+        elif self.replay:
+            queue = ['沿保存轨迹连续执行；无需逐个添加目标。']
         for index, goal in enumerate(goals):
             point = goal.get('position', [])
             if len(point) != 3:
@@ -290,6 +295,8 @@ def main(args=None):
     parser = argparse.ArgumentParser(description='Saved-map floor selection and click adaptation')
     parser.add_argument('--map', required=True)
     parser.add_argument('--clock-port', type=int, default=8767)
+    parser.add_argument('--replay', action='store_true',
+                        help='Saved-trajectory view only: no floor clicks, clock server or live point-cloud display')
     options, ros_args = parser.parse_known_args(args)
     saved_map = PatrolMap(Path(options.map))
     rclpy.init(args=ros_args)
@@ -297,17 +304,23 @@ def main(args=None):
     class PatrolDisplay(Node):
         def __init__(self):
             super().__init__('louti_patrol_display')
+            self.replay = bool(options.replay)
             self.selection = FloorSelection(saved_map, self.get_clock().now().nanoseconds)
-            self.ui = OperatorSummary(self.selection)
-            self.operator_clock = OperatorClock(lambda: self.get_clock().now().nanoseconds)
-            self.operator_clock.start_server(host='0.0.0.0', port=options.clock_port)
+            self.ui = OperatorSummary(self.selection, replay=self.replay)
+            self.operator_clock = None
+            if not self.replay:
+                self.operator_clock = OperatorClock(lambda: self.get_clock().now().nanoseconds)
+                self.operator_clock.start_server(host='0.0.0.0', port=options.clock_port)
             self.reason, self.last_goal = '等待地图定位；请选择目标楼层，在可通行地面添加巡检点。', None
+            if self.replay:
+                self.reason = '轨迹回放模式：等待定位确认，随后可以开始沿保存轨迹行走。'
             self.error_detail = None
             self.last_seed_ns = self.last_goal_ns = 0
             self.mission_goals = []
             self.alignment = self.live_odom = self.pending_live_cloud = None
             self.map_valid, self.map_valid_rx = False, 0.
             self.map_subscribers = -1
+            self.floor_stats = None
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.map_pub = self.create_publisher(PointCloud2, PREFIX+'map_cloud', latched)
             self.floor_pub = self.create_publisher(PointCloud2, PREFIX+'floor_cloud', latched)
@@ -322,20 +335,26 @@ def main(args=None):
             self.floor_goals_pub = self.create_publisher(MarkerArray, PREFIX+'floor_goals', latched)
             self.floor_robot_pub = self.create_publisher(MarkerArray, PREFIX+'floor_robot', 2)
             self.live_cloud_pub = self.create_publisher(PointCloud2, PREFIX+'floor_live_cloud', qos_profile_sensor_data)
-            self.create_subscription(String, PREFIX+'floor', self.select_floor, 10)
-            self.create_subscription(PoseStamped, PREFIX+'goal', self.goal, 10)
-            self.create_subscription(PoseWithCovarianceStamped, PREFIX+'initialpose', self.seed, 10)
+            if not self.replay:
+                self.create_subscription(String, PREFIX+'floor', self.select_floor, 10)
+                self.create_subscription(PoseStamped, PREFIX+'goal', self.goal, 10)
+                self.create_subscription(PoseWithCovarianceStamped, PREFIX+'initialpose', self.seed, 10)
             self.create_subscription(String, PREFIX+'status', self.mission_status, 10)
             self.create_subscription(String, PREFIX+'localization_status', self.localization_status, 10)
             self.create_subscription(String, '/louti/gate_status', self.gate_status, 10)
             self.create_subscription(Bool, '/louti/armed', self.armed_status, 10)
             self.create_subscription(TransformStamped, PREFIX+'alignment', self.aligned, latched)
             self.create_subscription(Bool, PREFIX+'localization_valid', self.validity, 10)
-            self.create_subscription(Odometry, '/louti/body_odom', self.body, qos_profile_sensor_data)
-            self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.live_cloud,
-                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
+            if not self.replay:
+                self.create_subscription(Odometry, '/louti/body_odom', self.body, qos_profile_sensor_data)
+                self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.live_cloud,
+                    QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
             self.map_message = self.make_cloud(bounded_points(saved_map.cloud), MAP_FRAME)
-            self.refresh_floor()
+            if self.replay:
+                self.publish_floor_tf()
+                self.publish_status()
+            else:
+                self.refresh_floor()
             self.create_timer(.5, self.tick)
 
         def make_cloud(self, points, frame):
@@ -459,7 +478,7 @@ def main(args=None):
                 data = json.loads(msg.data)
                 if data.get('map_id') != saved_map.map_id:
                     return
-                goals = data.get('goals', [])
+                goals = [] if self.replay else data.get('goals', [])
                 if not isinstance(goals, list) or len(goals) > 1000:
                     raise ValueError('Invalid goal status')
                 for goal in goals:
@@ -470,7 +489,8 @@ def main(args=None):
                         raise ValueError('Invalid goal pose')
                 self.mission_goals = goals
                 self.ui.update('mission', data, time.monotonic())
-                self.draw_goals()
+                if not self.replay:
+                    self.draw_goals()
                 self.publish_status()
             except (ValueError, TypeError, KeyError):
                 return
@@ -549,6 +569,8 @@ def main(args=None):
                 self.live_odom = msg
 
         def live_cloud(self, raw):
+            if self.replay:
+                return
             self.pending_live_cloud = raw
 
         def live_ready(self):
@@ -556,6 +578,8 @@ def main(args=None):
                     and time.monotonic()-self.map_valid_rx < .5)
 
         def draw_live(self):
+            if self.replay:
+                return
             clear = Marker()
             clear.action = Marker.DELETEALL
             markers = [clear]
@@ -601,8 +625,10 @@ def main(args=None):
 
         def publish_floor_tf(self):
             transforms = []
-            for child, z in ((GROUND_FRAME, saved_map.floors[0]['z']),
-                             (FLOOR_FRAME, self.selection.floor['z'])):
+            references = [(GROUND_FRAME, saved_map.floors[0]['z'])]
+            if not self.replay:
+                references.append((FLOOR_FRAME, self.selection.floor['z']))
+            for child, z in references:
                 tf = TransformStamped()
                 tf.header.frame_id = MAP_FRAME
                 # The whole-map ground is fixed. The selected-floor origin can
@@ -624,10 +650,11 @@ def main(args=None):
 
         def publish_status(self):
             data = self.selection.status()
-            clock = self.operator_clock.status()
+            clock = self.operator_clock.status() if self.operator_clock is not None else {
+                'ready': True, 'reason': '轨迹回放无需点位时间校准', 'disabled': True}
             data.update(reason=self.reason, last_goal=self.last_goal, motion_command=False,
                         operator_clock=clock, error_detail=self.error_detail,
-                        floor_navigation=self.floor_stats)
+                        floor_navigation=self.floor_stats, replay=self.replay)
             self.ui.update('clock', clock, time.monotonic())
             self.status_pub.publish(String(data=json.dumps(data, ensure_ascii=False)))
             for publisher, text in zip(self.ui_publishers, self.ui.texts(time.monotonic())):
@@ -637,12 +664,14 @@ def main(args=None):
             count = self.map_pub.get_subscription_count()
             if count != self.map_subscribers:
                 self.map_pub.publish(self.map_message)
-                self.floor_pub.publish(self.floor_message)
-                self.grid_pub.publish(self.grid_message)
-                self.walkable_pub.publish(self.walkable_message)
+                if not self.replay:
+                    self.floor_pub.publish(self.floor_message)
+                    self.grid_pub.publish(self.grid_message)
+                    self.walkable_pub.publish(self.walkable_message)
                 self.map_subscribers = count
             self.publish_floor_tf()
-            self.draw_live()
+            if not self.replay:
+                self.draw_live()
             self.publish_status()
 
     node = PatrolDisplay()
@@ -651,7 +680,8 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        node.operator_clock.close()
+        if node.operator_clock is not None:
+            node.operator_clock.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

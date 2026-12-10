@@ -1,6 +1,8 @@
 """Elevator-LIO + existing independent SCAN/Go2 interfaces; starts disarmed."""
 from pathlib import Path
+import math
 import yaml
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler, EmitEvent
 from launch.event_handlers import OnProcessExit
@@ -10,6 +12,15 @@ from launch_ros.actions import Node
 from louti_bringup.configuration import robot_config
 
 
+def driver_frequency(runtime_path):
+    """Use the same immutable per-run YAML as LIO, including replay's 10 Hz."""
+    runtime = yaml.safe_load(Path(runtime_path).read_text())
+    frequency = float(runtime['pub']['lidar_frequency'])
+    if not math.isfinite(frequency) or not .5 <= frequency <= 100.:
+        raise ValueError('Configured LiDAR frequency is outside the driver range')
+    return frequency
+
+
 def setup(context):
     cfg = robot_config(LaunchConfiguration('config_file').perform(context))
     mapping = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
@@ -17,9 +28,10 @@ def setup(context):
     frame = mount.get('child', mount.get('child_frame_id', '')).lstrip('/')
     if not frame:
         raise ValueError('Actual LiDAR calibration frame is required')
+    frequency = driver_frequency(Path(get_package_share_directory('lio')) / 'yaml/runtime/stairs.yaml')
     driver = Node(package='livox_ros_driver2', executable='livox_ros_driver2_node',
         name='louti_livox_driver', output='screen', parameters=[{
-            'xfer_format': 1, 'multi_topic': 0, 'data_src': 0, 'publish_freq': 20.0,
+            'xfer_format': 1, 'multi_topic': 0, 'data_src': 0, 'publish_freq': frequency,
             'output_data_type': 0, 'frame_id': frame,
             'user_config_path': '/project-config/local/elevator/livox.json',
         }], remappings=[('/livox/lidar', '/louti/raw/lidar'), ('/livox/imu', '/louti/raw/imu')])

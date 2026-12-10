@@ -4,8 +4,10 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 container=louti-patrol
 image=louti:patrol
+execution_mode="${LOUTI_EXECUTION_MODE:-patrol}"
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Use a short map name with letters, digits, _ or -.'; }
+[[ "$execution_mode" == patrol || "$execution_mode" == replay ]] || die 'Invalid indoor execution mode.'
 owned() {
   [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$1")" == shan504/louti ]] \
     || die "$1 is not owned by the indoor project."
@@ -120,6 +122,9 @@ case "$action" in
       if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
         [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.map"}}' "$container")" == "$1" ]] \
           || die 'Another patrol map is running; stop it before choosing a different map.'
+        running_mode="$(docker inspect -f '{{index .Config.Labels "io.louti.execution"}}' "$container")"
+        [[ -n "$running_mode" && "$running_mode" != '<no value>' ]] || running_mode=patrol
+        [[ "$running_mode" == "$execution_mode" ]] || die 'Another execution mode is running; use scripts/replay.sh start to switch safely.'
         printf '%s\n' '巡检已在运行，保留当前定位和全部点位。'
         flock -u 8
         exec 8>&-
@@ -162,10 +167,12 @@ PY
       || args=(-e CYCLONEDDS_URI=file:///project-config/local/cyclonedds.xml)
     docker run -d --name "$container" --label io.louti.project=shan504/louti \
       --label io.louti.component=patrol --label "io.louti.map=$1" \
+      --label "io.louti.execution=$execution_mode" \
       --init --network host --ipc host --cap-drop=ALL --security-opt=no-new-privileges \
       --user "$(id -u):$(id -g)" --stop-signal SIGINT \
       --log-opt max-size=20m --log-opt max-file=3 \
       -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+      -e "LOUTI_EXECUTION_MODE=$execution_mode" \
       -e HOME=/runtime/patrol/home -e ROS_HOME=/runtime/patrol/ros -e ROS_LOG_DIR=/runtime/patrol/logs \
       "${args[@]}" \
       --mount "type=bind,src=$root,dst=/project-code,readonly" \
@@ -175,10 +182,17 @@ PY
       --mount "type=bind,src=$map,dst=/patrol-map,readonly" \
       --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
       bash /project-code/scripts/patrol_run.sh
-    printf '%s\n' '巡检界面已启动，运动保持禁用。连接 ws://192.168.1.230:8766；使用 visualization/foxglove_patrol.json。' \
+    if [[ "$execution_mode" == replay ]]; then
+      printf '%s\n' '保存轨迹复走已准备，运动保持禁用。无需选楼层或添加目标。' \
+        '机器狗放回建图起点并保持原朝向，静止等待自动定位。' \
+        '面板：ws://192.168.1.230:8766；导入 visualization/foxglove_replay.json，点击开始复走。' \
+        '也可在另一终端运行 bash scripts/replay.sh run；该命令会请求启用运动。'
+    else
+      printf '%s\n' '巡检界面已启动，运动保持禁用。连接 ws://192.168.1.230:8766；使用 visualization/foxglove_patrol.json。' \
       '先在运行 Foxglove 的同一台电脑打开 http://192.168.1.230:8767，完成点击时钟校准。' \
       '机器狗放回建图起点并保持原朝向；正在自动匹配保存的起点，定位就绪后添加目标并点击开始巡检。' \
       '实时日志：bash scripts/patrol.sh logs；原始日志：bash scripts/patrol.sh raw-logs'
+    fi
     flock -u 8
     exec 8>&-
     if [[ "$follow_logs" == true ]]; then

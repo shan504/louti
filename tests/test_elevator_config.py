@@ -1,7 +1,9 @@
 """Pure host-side tests: actual mount inversion, profile isolation, sensor fidelity."""
+import ast
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import tempfile
@@ -47,8 +49,8 @@ class ElevatorConfigTests(unittest.TestCase):
     def write(self, name, value):
         (self.local / name).write_text(json.dumps(value))
 
-    def generated(self):
-        destination = prepare_elevator.prepare(self.root)
+    def generated(self, profile='mapping'):
+        destination = prepare_elevator.prepare(self.root, profile=profile)
         def load(name):
             return yaml.safe_load((destination / name).read_text())
         return destination, load
@@ -114,6 +116,71 @@ class ElevatorConfigTests(unittest.TestCase):
         self.write('livox.json', self.livox)
         _, load = self.generated()
         self.assertEqual(load('livox.json')['lidar_log_cache_size_MB'], 0)
+
+    def test_replay_reduces_live_work_without_changing_mount_clock_or_saved_inputs(self):
+        destination, load = self.generated()
+        mapping_files = {p.relative_to(destination): p.read_bytes()
+                         for p in destination.rglob('*') if p.is_file()}
+        hardware = {p: p.read_bytes() for p in self.local.iterdir() if p.is_file()}
+        base_runtime = load('runtime/stairs.yaml')
+        sensor = load('sensors/go2.yaml')
+        driver = load('livox.json')
+        _, load = self.generated('replay')
+        runtime = load('runtime/stairs.yaml')
+        self.assertEqual(runtime['pub']['lidar_frequency'], 10.)
+        self.assertEqual(runtime['downsample']['point_filter_num'], 4)
+        self.assertEqual(runtime['downsample']['adaptive']['target_points'], 10000.)
+        self.assertEqual(runtime['downsample']['blind'], base_runtime['downsample']['blind'])
+        self.assertEqual(runtime['downsample']['filter_size'], base_runtime['downsample']['filter_size'])
+        self.assertEqual(runtime['estimator'], base_runtime['estimator'])
+        self.assertFalse(runtime['pcd_save']['global_map_save_enable'])
+        self.assertEqual(runtime['pcd_save']['every_n_frame_save'], -1)
+        self.assertFalse(runtime['pub']['global_map_pub_enable'])
+        self.assertFalse(runtime['pub']['ikdtree_pub_enable'])
+        self.assertFalse(runtime['pub']['high_frequency_odom'])
+        self.assertEqual(runtime['pub']['clouds_lidar_pub_every_n'], 10)
+        logging = load('logging/default.yaml')['log']
+        self.assertFalse(logging['file']['enabled'])
+        self.assertTrue(all(not value['enabled'] for value in logging['file'].values()
+                            if isinstance(value, dict) and 'enabled' in value))
+        self.assertTrue(logging['console']['warn'])
+        self.assertTrue(logging['console']['error'])
+        self.assertEqual(load('sensors/go2.yaml'), sensor)
+        self.assertEqual(load('livox.json'), driver)
+        for path, contents in hardware.items():
+            self.assertEqual(path.read_bytes(), contents)
+        # Returning to mapping restores its complete original recording profile.
+        self.generated()
+        self.assertEqual(mapping_files, {p.relative_to(destination): p.read_bytes()
+                                        for p in destination.rglob('*') if p.is_file()})
+
+    def test_launch_drives_livox_at_the_generated_lio_frequency(self):
+        path = ROOT / 'src/louti_bringup/launch/elevator.launch.py'
+        tree = ast.parse(path.read_text())
+        helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'driver_frequency')
+        namespace = dict(Path=Path, yaml=yaml, math=math)
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), 'exec'), namespace)
+        for profile, expected in (('mapping', 20.), ('replay', 10.)):
+            destination, _ = self.generated(profile)
+            self.assertEqual(namespace['driver_frequency'](destination / 'runtime/stairs.yaml'), expected)
+        for value in (0., float('nan'), 101.):
+            runtime = destination / 'runtime/stairs.yaml'
+            runtime.write_text(yaml.safe_dump({'pub': {'lidar_frequency': value}}))
+            with self.assertRaises(ValueError):
+                namespace['driver_frequency'](runtime)
+        dictionaries = [n for n in ast.walk(tree) if isinstance(n, ast.Dict)]
+        publish_values = [v for n in dictionaries for k, v in zip(n.keys, n.values)
+                          if isinstance(k, ast.Constant) and k.value == 'publish_freq']
+        self.assertEqual(len(publish_values), 1)
+        self.assertIsInstance(publish_values[0], ast.Name)
+        self.assertEqual(publish_values[0].id, 'frequency')
+
+    def test_unknown_profile_is_rejected_without_writing_or_changing_hardware(self):
+        before = {p: p.read_bytes() for p in self.local.iterdir()}
+        with self.assertRaisesRegex(ValueError, 'mapping or replay'):
+            self.generated('unsupported')
+        self.assertEqual(before, {p: p.read_bytes() for p in self.local.iterdir()})
+        self.assertFalse((self.local / 'elevator').exists())
 
     def test_internal_extrinsic_mismatch_rejected_without_output(self):
         path = self.root / 'config/fastlio.yaml'

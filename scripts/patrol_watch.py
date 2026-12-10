@@ -16,6 +16,7 @@ TOPICS = {
     'sensor_valid': ('/louti/sensor_clock_valid', 'Bool'),
     'gate': ('/louti/gate_status', 'String'),
     'armed': ('/louti/armed', 'Bool'),
+    'replay': ('/louti/replay/status', 'String'),
 }
 PHASES = {'idle':'等待开始', 'preparing':'正在规划', 'ready':'正在预检',
           'running':'正在巡检', 'aligning':'正在对齐朝向', 'paused':'已暂停',
@@ -128,7 +129,7 @@ class PatrolConsole:
         detail = self.reason('map_status', now)
         if self.fresh('map_status', now) and map_data.get('seed_floor'):
             detail += '；初始楼层 '+clean(map_data['seed_floor'])
-        return {
+        rows = {
             'mission':'巡检：'+mission_text,
             'ack':'操作回执：'+self.ack(),
             'map':'地图定位：'+self.boolean('map_valid', now)+'｜'+detail,
@@ -137,6 +138,19 @@ class PatrolConsole:
             'gate':'运动门控：'+self.boolean('armed', now, '已启用', '未启用')+'｜'+gate_reason,
             'blocked':'启动条件：'+self.blockers(now),
         }
+        if mission.get('execution_mode') == 'replay':
+            rows['mission'] = '轨迹复走：'+(absent or
+                f"{PHASES.get(phase, phase or '未知')}｜{clean(mission.get('reason', ''))}")
+            replay = self.data('replay')
+            detail = self.availability('replay', now)
+            if not detail:
+                try:
+                    progress, length = float(replay['progress_m']), float(replay['total_m'])
+                    detail = f'{progress:.1f}/{length:.1f} 米｜'+clean(replay.get('reason', ''))
+                except (KeyError, TypeError, ValueError):
+                    detail = clean(replay.get('reason', '等待连续跟踪状态'))
+            rows['replay'] = '连续跟踪：'+detail
+        return rows
 
     def changes(self, now):
         current = self.rows(now)

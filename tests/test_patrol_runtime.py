@@ -172,17 +172,24 @@ elif args[0]=='exec' and '/project-code/scripts/patrol_watch.py' in args:
         self.assertNotIn('/api/sport/request', ' '.join(run))
 
     def test_real_gate_rejects_two_indoor_velocity_or_route_writers(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('sport_ownership',
+            ROOT/'src/louti_bringup/louti_bringup/sport_ownership.py')
+        ownership = importlib.util.module_from_spec(spec); spec.loader.exec_module(ownership)
         parsed = ast.parse((ROOT/'src/louti_bringup/louti_bringup/control_gate.py').read_text())
         cls = next(item for item in parsed.body if isinstance(item, ast.ClassDef))
         method = next(item for item in cls.body if isinstance(item, ast.FunctionDef) and item.name == 'check_graph')
-        namespace = {}
+        namespace = {'time': SimpleNamespace(monotonic=lambda: 12.2)}
         exec(compile(ast.Module(body=[method], type_ignores=[]), '<real-gate-graph-check>', 'exec'), namespace)
         counts = {'/cmd_vel': 0, '/louti/cmd_vel': 1, '/louti/route_valid': 1}
+        writer = SimpleNamespace(node_name='gate', node_namespace='/',endpoint_gid=bytes([1])+bytes(23))
+        watcher = ownership.SportOwnership(10.)
+        watcher.update_graph([writer],('gate','/'),10.)
         node = SimpleNamespace(count_publishers=lambda name: counts[name],
             get_name=lambda: 'gate', get_namespace=lambda: '/',
             get_node_names_and_namespaces=lambda: [('gate', '/')],
-            get_publishers_info_by_topic=lambda _: [SimpleNamespace(node_name='gate', node_namespace='/')],
-            count_subscribers=lambda _: 1)
+            get_publishers_info_by_topic=lambda _: [writer], sport_ownership=watcher,
+            get_subscriptions_info_by_topic=lambda _: [SimpleNamespace(node_name='robot',node_namespace='/')])
         self.assertEqual(namespace['check_graph'](node), '')
         for topic in ('/louti/cmd_vel', '/louti/route_valid'):
             counts[topic] = 2

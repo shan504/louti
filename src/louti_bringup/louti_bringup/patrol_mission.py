@@ -21,6 +21,20 @@ from .configuration import robot_config
 from .geometry import transform, matrix_quaternion
 from .patrol_map import PatrolMap
 from .patrol_mission_core import ACTIVE, CommandFeedback, Goal, Mission, angle, path_distance
+from .survey_replay import extract_survey_replay
+
+
+def prepare_saved_replay(replay, start_map, corridor):
+    """Keep survey order exactly; a near path crossing is not a replay start."""
+    start = np.asarray(start_map, dtype=float)
+    limit = min(float(corridor), .20)
+    if start.shape != (3,) or not np.isfinite(start).all() or not .05 <= limit <= .20:
+        raise ValueError('连续轨迹起点或路线走廊参数无效')
+    distance = float(np.linalg.norm(start-replay.points[0]))
+    if distance > limit:
+        raise ValueError(f'机器狗距离原建图起点 {distance:.3f} 米，需在 {limit:.3f} 米内；'
+                         '请遥控回建图起点并确认定位，然后重新点击开始')
+    return replay.points.copy(), [len(replay.points)-1]
 
 
 def plan_saved_route(map_object, start, goals, goal_offset=0):
@@ -65,6 +79,7 @@ def main(args=None):
     parser.add_argument('--map', dest='map_dir', default='')
     parser.add_argument('--config', default='/project-config/local/robot.yaml')
     parser.add_argument('--runtime-dir', default='/runtime/patrol')
+    parser.add_argument('--execution-mode', choices=('patrol', 'replay'), default='patrol')
     options, ros_args = parser.parse_known_args(args)
 
     class PatrolNode(Node):
@@ -73,11 +88,19 @@ def main(args=None):
             self.map = PatrolMap(self.declare_parameter('map_dir', options.map_dir).value)
             self.config_file = self.declare_parameter('config_file', options.config).value
             self.cfg = robot_config(self.config_file)
+            self.execution_mode = options.execution_mode
             self.runtime = Path(self.declare_parameter('runtime_dir', options.runtime_dir).value)
             self.queue_directory = self.runtime/'queues'/self.map.map_id
             self.queue_directory.mkdir(parents=True, exist_ok=True)
             self.mission = Mission(self.map.map_id, corridor=self.cfg['corridor_radius_m'],
-                                   max_yaw=self.cfg['max_yaw'])
+                                   max_yaw=self.cfg['max_yaw'], continuous=self.execution_mode == 'replay')
+            self.replay = extract_survey_replay(self.map) if self.execution_mode == 'replay' else None
+            if self.replay is not None:
+                final = self.replay.points[-1]
+                floor = min(self.map.floors, key=lambda value: abs(value['body_z']-final[2]))
+                self.mission.add(self.map.map_id, dict(floor_id=floor['id'], position=final.tolist(),
+                                                     yaw=self.replay.final_yaw))
+                self.mission.reason = f'已加载 {self.replay.length_m:.1f} 米连续建图轨迹；确认位于原起点后点击开始'
             self.session = None
             self.pose = self.alignment = None
             self.pose_rx = self.alignment_rx = -math.inf
@@ -86,10 +109,12 @@ def main(args=None):
             self.map_valid_rx = self.body_valid_rx = self.armed_rx = -math.inf
             self.map_status, self.gate_status = {}, {}
             self.map_status_rx = self.gate_status_rx = -math.inf
+            self.body_status, self.body_status_rx = '', -math.inf
             self.scan_command, self.scan_rx = (0., 0., 0.), -math.inf
             self.scan_process = self.scan_log = None
             self.scan_stop_at = None
-            self.route_map = None
+            self.route_map = self.replay.points.copy() if self.replay is not None else None
+            self.replay_status, self.replay_status_rx, self.replay_route_id = {}, -math.inf, None
             self.pending_start = None
             self.plan_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='patrol-route')
             self.plan_future = self.plan_context = None
@@ -123,15 +148,18 @@ def main(args=None):
             self.create_subscription(TransformStamped, '/louti/patrol/alignment', self.on_alignment, 1)
             self.create_subscription(Bool, '/louti/patrol/localization_valid', self.on_map_valid, 1)
             self.create_subscription(Bool, '/louti/localization_valid', self.on_body_valid, 1)
+            self.create_subscription(String, '/louti/localization_status', self.on_body_status, 1)
             self.create_subscription(String, '/louti/patrol/localization_status', self.on_map_status, 1)
             self.create_subscription(String, '/louti/gate_status', self.on_gate_status, 1)
+            self.create_subscription(String, '/louti/replay/status', self.on_replay_status, 1)
             self.create_subscription(Bool, '/louti/armed', self.on_armed, 1)
             self.create_subscription(Twist, '/louti/patrol/scan_cmd', self.on_scan, 1)
             self.create_subscription(String, '/louti/patrol/goal_request', self.on_goal, 10)
             self.create_subscription(String, '/louti/patrol/action', self.on_action, 10)
             self.create_timer(.02, self.tick)
             self.publish_visuals()
-            self.get_logger().info('已加载巡检地图；添加目标不会运动，必须明确点击 start。')
+            self.get_logger().info(self.mission.reason if self.replay is not None else
+                                   '已加载巡检地图；添加目标不会运动，必须明确点击 start。')
 
         def source_fresh(self, stamp, maximum=.3):
             value = stamp.sec+stamp.nanosec*1e-9
@@ -148,6 +176,8 @@ def main(args=None):
                 self.body_valid = self.map_valid = False
                 self.map_status = {}
                 self.map_status_rx = -math.inf
+                self.body_status, self.body_status_rx = '', -math.inf
+                self.replay_status, self.replay_status_rx = {}, -math.inf
             self.session = msg.data
 
         def on_pose(self, msg):
@@ -182,6 +212,9 @@ def main(args=None):
         def on_body_valid(self, msg):
             self.body_valid, self.body_valid_rx = bool(msg.data), time.monotonic()
 
+        def on_body_status(self, msg):
+            self.body_status, self.body_status_rx = str(msg.data).strip(), time.monotonic()
+
         def on_map_status(self, msg):
             try:
                 value = json.loads(msg.data)
@@ -201,6 +234,26 @@ def main(args=None):
                 self.gate_status_rx = time.monotonic()
             except (TypeError, ValueError):
                 self.gate_status = {}
+
+        def on_replay_status(self, msg):
+            try:
+                value = json.loads(msg.data)
+                if not isinstance(value, dict):
+                    raise ValueError('Replay status must be an object')
+                self.replay_status, self.replay_status_rx = value, time.monotonic()
+            except (TypeError, ValueError):
+                self.replay_status, self.replay_status_rx = {}, -math.inf
+
+        def replay_ready(self, now):
+            if self.execution_mode != 'replay':
+                return True, ''
+            status = self.replay_status
+            if not 0 <= now-self.replay_status_rx <= .5:
+                return False, '尚无最新连续轨迹跟随状态'
+            if (not self.replay_route_id or status.get('route_id') != self.replay_route_id
+                    or status.get('session_id') != self.session):
+                return False, '连续轨迹跟随器与本次路线或建图会话不一致'
+            return status.get('ready') is True, str(status.get('reason', '连续轨迹跟随器尚未就绪'))
 
         def on_armed(self, msg):
             self.armed, self.armed_rx = bool(msg.data), time.monotonic()
@@ -231,6 +284,8 @@ def main(args=None):
 
         def on_goal(self, msg):
             try:
+                if getattr(self, 'execution_mode', 'patrol') == 'replay':
+                    raise ValueError('当前是连续建图轨迹回放，无需添加中间目标；请确认原起点后点击开始')
                 value = json.loads(msg.data)
                 goal = Goal.parse(value)
                 if value.get('map_id') != self.map.map_id:
@@ -260,6 +315,7 @@ def main(args=None):
 
         def start_blockers(self, now):
             blockers = []
+            upstream_reason = self.body_status if 0 <= now-self.body_status_rx <= .5 else ''
             if self.mission.active or self.arm_future is not None:
                 blockers.append('已有任务正在启动或运行，请先暂停')
             if not self.mission.goals:
@@ -267,9 +323,11 @@ def main(args=None):
             if self.armed or not 0 <= now-self.armed_rx <= .5:
                 blockers.append('运动门控尚未确认停止或状态未更新，请先暂停并等待状态恢复')
             if not self.session or self.pose is None:
-                blockers.append('尚未收到当前建图会话的机器狗位姿，请等待雷达定位初始化')
+                blockers.append('尚未收到当前会话机身位姿；上游里程计状态：'+upstream_reason if upstream_reason else
+                    '尚未收到当前建图会话的机器狗位姿，请等待雷达定位初始化')
             elif not self.body_valid or not 0 <= now-self.body_valid_rx <= .5:
-                blockers.append('实时雷达里程计尚未就绪，请保持机器狗静止等待初始化')
+                blockers.append('实时机身位姿不可用；上游里程计状态：'+upstream_reason if upstream_reason else
+                    '实时雷达里程计尚未就绪，请保持机器狗静止等待初始化')
             elif (not 0 <= now-self.pose_rx <= .3
                     or not -.1 <= self.get_clock().now().nanoseconds*1e-9-self.pose_stamp <= .3):
                 blockers.append('实时位姿数据已过期，当前不能启动运动')
@@ -283,7 +341,9 @@ def main(args=None):
                 if status.get('seed_error') or status.get('seed_status') == 'rejected':
                     blockers.append('地图初始位姿未通过：' + (detail or '请查看最新定位状态'))
                 elif not status.get('seed_floor') and status.get('initial_pose_mode') == 'saved-start':
-                    blockers.append('等待实时机身位姿，随后自动采用保存起点定位')
+                    blockers.append('保存起点定位暂不可用，请先恢复实时机身位姿' if
+                        upstream_reason and (self.pose is None or not self.body_valid) else
+                        '等待实时机身位姿，随后自动采用保存起点定位')
                 elif not status.get('seed_floor'):
                     blockers.append('尚未设置地图初始位姿：先选机器狗所在楼层，用定位工具点当前位置并拖出朝向')
                 else:
@@ -303,6 +363,11 @@ def main(args=None):
                     action = json.loads(action)['action']
                 if not isinstance(action, str):
                     raise ValueError('操作必须是 start、pause 等字符串')
+                if getattr(self, 'execution_mode', 'patrol') == 'replay':
+                    if action == 'resume':
+                        raise ValueError('连续回放暂不支持中途恢复；请遥控回原建图起点，确认定位后点击开始')
+                    if action.split(':', 1)[0] in ('clear', 'undo', 'load', 'save'):
+                        raise ValueError('连续回放使用完整已保存建图轨迹，不修改或加载多点队列；请使用开始、暂停或取消')
                 if action in ('start', 'resume'):
                     now = time.monotonic()
                     blockers = self.start_blockers(now)
@@ -322,6 +387,8 @@ def main(args=None):
                     self.cancel_planning()
                     self.request_disarm()
                     self.stop_scan()
+                    if getattr(self, 'execution_mode', 'patrol') == 'replay':
+                        self.mission.reason = '连续回放已停止；中途恢复不可用，请回原建图起点后重新开始'
                     self.persist()
                 elif action == 'clear':
                     if self.armed:
@@ -375,21 +442,28 @@ def main(args=None):
             if index >= len(self.mission.goals):
                 raise ValueError('队列已完成；使用 start 重新执行')
             generation = self.map_status.get('alignment_generation', self.map_status.get('generation'))
-            if self.plan_future is None:
+            if self.execution_mode == 'replay':
+                if resume:
+                    raise ValueError('连续回放不能从中途重新定位进度，请回原建图起点后点击开始')
                 alignment = self.alignment.copy()
                 start = (alignment @ self.pose)[:3, 3]
-                self.plan_context = (self.session, alignment, generation)
-                self.plan_future = self.plan_worker.submit(plan_saved_route, self.map, start,
-                                                           tuple(self.mission.goals[index:]), index)
-                return
-            if not self.plan_future.done():
-                return
-            session, alignment, prepared_generation = self.plan_context
-            if (session != self.session or generation != prepared_generation
-                    or not np.allclose(alignment, self.alignment, atol=1e-6)):
-                raise ValueError('规划过程中地图坐标变化，请重新定位后启动')
-            route_map, goal_indices = self.plan_future.result()
-            self.plan_future = self.plan_context = None
+                route_map, goal_indices = prepare_saved_replay(self.replay, start, self.cfg['corridor_radius_m'])
+            else:
+                if self.plan_future is None:
+                    alignment = self.alignment.copy()
+                    start = (alignment @ self.pose)[:3, 3]
+                    self.plan_context = (self.session, alignment, generation)
+                    self.plan_future = self.plan_worker.submit(plan_saved_route, self.map, start,
+                                                               tuple(self.mission.goals[index:]), index)
+                    return
+                if not self.plan_future.done():
+                    return
+                session, alignment, prepared_generation = self.plan_context
+                if (session != self.session or generation != prepared_generation
+                        or not np.allclose(alignment, self.alignment, atol=1e-6)):
+                    raise ValueError('规划过程中地图坐标变化，请重新定位后启动')
+                route_map, goal_indices = self.plan_future.result()
+                self.plan_future = self.plan_context = None
             inverse = np.linalg.inv(alignment)
             route_world = route_map @ inverse[:3, :3].T + inverse[:3, 3]
             # begin() disallows active missions; preparing is a lock-only stage.
@@ -412,9 +486,14 @@ def main(args=None):
                 log_dir.mkdir(parents=True, exist_ok=True)
                 self.scan_log = (log_dir/(route_file.stem+'.log')).open('w')
                 self.scan_rx = -math.inf
-                self.scan_process = subprocess.Popen([
+                self.replay_route_id = route_file.stem if self.execution_mode == 'replay' else None
+                self.replay_status, self.replay_status_rx = {}, -math.inf
+                process_command = (['python3', '-m', 'louti_bringup.replay_follower',
+                    '--route-file', str(route_file), '--config', self.config_file]
+                    if self.execution_mode == 'replay' else [
                     'ros2', 'launch', '/project-code/src/louti_bringup/launch/patrol_navigation.launch.py',
-                    'route_file:='+str(route_file), 'config_file:='+self.config_file],
+                    'route_file:='+str(route_file), 'config_file:='+self.config_file])
+                self.scan_process = subprocess.Popen(process_command,
                     stdin=subprocess.DEVNULL, stdout=self.scan_log, stderr=subprocess.STDOUT,
                     start_new_session=True)
                 self.scan_stop_at = None
@@ -467,7 +546,8 @@ def main(args=None):
                     self.scan_log.close()
                     self.scan_log = None
                 if unexpected:
-                    self.fail(f'SCAN 进程退出（{code}），请检查 runtime/patrol/logs')
+                    engine = '连续轨迹跟随' if self.execution_mode == 'replay' else 'SCAN'
+                    self.fail(f'{engine}进程退出（{code}），请检查 runtime/patrol/logs')
             elif self.scan_stop_at is not None:
                 elapsed = now-self.scan_stop_at
                 if elapsed > 6.:
@@ -513,24 +593,31 @@ def main(args=None):
                 scan_ready = (not scan_required or (self.scan_process is not None
                     and self.scan_process.poll() is None and now-self.scan_rx <= .2
                     and self.count_publishers('/louti/patrol/scan_cmd') == 1))
+                replay_ready, replay_reason = self.replay_ready(now)
+                scan_ready = scan_ready and replay_ready
+                if self.execution_mode == 'replay' and self.mission.phase in ('running', 'aligning') and not replay_ready:
+                    self.fail('连续轨迹跟随停止：'+replay_reason)
                 if self.mission.phase == 'ready':
                     if not route_valid:
                         self.fail('启动前地图定位或路线已失效')
                     elif now > self.arm_deadline:
-                        self.fail('运动门控预检超时：'+str(self.gate_status.get('blocking', '未知原因')))
+                        self.fail(('连续轨迹跟随预检超时：'+replay_reason) if not replay_ready else
+                                  '运动门控预检超时：'+str(self.gate_status.get('blocking', '未知原因')))
+                    elif self.execution_mode == 'replay' and not replay_ready and self.arm_attempted:
+                        self.fail('启用运动前连续轨迹跟随失效：'+replay_reason)
                     elif self.arm_future is None and not self.arm_attempted and scan_ready:
                         if (now-self.gate_status_rx <= .5 and self.gate_status.get('ready_to_arm')
                                 and not self.gate_status.get('blocking') and self.arm_client.service_is_ready()):
                             self.arm_attempted = True
                             self.arm_future = self.arm_client.call_async(SetBool.Request(data=True))
-                    if self.arm_future is not None and self.arm_future.done():
+                    if self.mission.phase == 'ready' and self.arm_future is not None and self.arm_future.done():
                         result = self.arm_future.result()
                         self.arm_future = None
                         if result is None or not result.success:
                             self.fail('运动门控拒绝启动：'+(result.message if result else '无响应'))
                         else:
                             self.arm_accepted_at = now
-                    if self.arm_accepted_at is not None:
+                    if self.mission.phase == 'ready' and self.arm_accepted_at is not None:
                         if self.armed and now-self.armed_rx <= .3:
                             self.mission.activate()
                             self.forward_after = now
@@ -546,7 +633,9 @@ def main(args=None):
                     command, enabled, disarm = self.mission.tick(now, self.pose[:3, 3], yaw, scan_command,
                         armed=armed, healthy=healthy and scan_ready and bool(self.map_status.get('locked'))
                         and self.map_status.get('alignment_generation', self.map_status.get('generation')) == self.lock_generation,
-                        session=self.session, alignment=self.alignment)
+                        session=self.session, alignment=self.alignment,
+                        continuous_completed=self.execution_mode == 'replay' and
+                            replay_ready and self.replay_status.get('completed') is True)
                     if previous_phase == 'aligning' and self.mission.phase == 'running':
                         self.forward_after = now
                     if self.last_progress_pose is not None:
@@ -585,7 +674,8 @@ def main(args=None):
 
         def persist(self):
             try:
-                self.mission.save(self.queue_directory, 'last_session')
+                self.mission.save(self.queue_directory,
+                    'replay_last_session' if self.execution_mode == 'replay' else 'last_session')
             except OSError as exc:
                 self.get_logger().warning('队列进度保存失败：'+str(exc))
 
@@ -601,6 +691,10 @@ def main(args=None):
                        self.feedback.error or (self.mission.reason if self.mission.active else
                        ('；'.join(blockers[:2]) if blockers else self.mission.reason)))
             state.update(localization_valid=bool(self.healthy(now)),
+                         execution_mode=self.execution_mode,
+                         replay_length_m=self.replay.length_m if self.replay is not None else None,
+                         replay_ready=self.replay_ready(now)[0] if self.replay is not None else None,
+                         replay_status=self.replay_status if self.replay is not None else None,
                          armed=bool(self.armed),
                          selected_map=self.map.map_id,
                          ready_to_arm=bool(self.gate_status.get('ready_to_arm', False)),

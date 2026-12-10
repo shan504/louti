@@ -30,7 +30,7 @@ PREFIX = '/louti/visualization/'
 class IndoorDisplay(Node):
     def __init__(self, *, node_name='louti_diagnostic_display', clouds=None,
                  input_decode_hz=5., cloud_publish_sec=1., cloud_status=None,
-                 ground_state_dir=None, require_map_localization=False):
+                 ground_state_dir=None, require_map_localization=False, live_cloud=True):
         if not 0 < input_decode_hz <= 10 or not .1 <= cloud_publish_sec <= 60:
             raise ValueError('Display processing and publishing rates must be bounded')
         super().__init__(node_name)
@@ -39,10 +39,13 @@ class IndoorDisplay(Node):
         lio = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
         self.mount = load_mount(cfg['body_from_lidar_file'])
         self.il = imu_from_lidar(lio['extrinsic_T'], lio['extrinsic_R'])
-        self.clouds = RollingCloud(max_points=100000) if clouds is None else clouds
+        self.live_cloud = bool(live_cloud)
+        self.clouds = (RollingCloud(max_points=100000) if clouds is None else clouds) if self.live_cloud else None
         self.input_decode_hz, self.cloud_publish_sec = input_decode_hz, cloud_publish_sec
         self.cloud_status = ({'window_seconds': 3., 'max_points': 100000}
                              if cloud_status is None else dict(cloud_status))
+        if not self.live_cloud:
+            self.cloud_status.update(retention='disabled; saved map supplied separately', max_points=0)
         self.pose, self.odom_rx, self.valid_rx, self.cloud_rx = None, 0., 0., 0.
         self.valid, self.reason = False, 'Waiting for localization health'
         self.cloud_stamp, self.session = None, None
@@ -58,7 +61,7 @@ class IndoorDisplay(Node):
         self.ground_pub = self.create_publisher(TFMessage, PREFIX + 'tf_static',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)) if self.ground else None
         self.label_pub = self.create_publisher(Marker, PREFIX + 'label', 2)
-        self.cloud_pub = self.create_publisher(PointCloud2, PREFIX + 'dense_cloud', qos_profile_sensor_data)
+        self.cloud_pub = self.create_publisher(PointCloud2, PREFIX + 'dense_cloud', qos_profile_sensor_data) if self.live_cloud else None
         self.status_pub = self.create_publisher(String, PREFIX + 'status', 2)
         vertices, colors = read_mesh(Path(__file__).parent / 'assets/go2/standing.npz')
         self.mesh_vertices = vertices
@@ -80,8 +83,9 @@ class IndoorDisplay(Node):
         self.create_subscription(Odometry, '/louti/lio/odometry', self.odom, qos_profile_sensor_data)
         # Keep only the newest serialized cloud. Expensive decoding happens at
         # only at the bounded processing rate, not once for every incoming scan.
-        self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud,
-            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
+        if self.live_cloud:
+            self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud,
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
         self.create_subscription(Bool, '/louti/localization_valid', self.health, 10)
         self.create_subscription(String, '/louti/localization_status', self.status, 10)
         if self.require_map_localization:
@@ -89,11 +93,12 @@ class IndoorDisplay(Node):
         self.create_subscription(String, '/louti/session_id', self.new_session,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_timer(.5, self.draw_model)
-        self.create_timer(1. / input_decode_hz, self.process_cloud)
-        self.create_timer(cloud_publish_sec, self.draw_cloud)
+        if self.live_cloud:
+            self.create_timer(1. / input_decode_hz, self.process_cloud)
+            self.create_timer(cloud_publish_sec, self.draw_cloud)
         self.get_logger().info(
-            f'Display only: cached fixed mesh + 2 Hz visual TF; input <= {input_decode_hz:g} Hz; '
-            f'cloud publication every {cloud_publish_sec:g} s; {self.cloud_status}. No control outputs.')
+            f'Display only: cached fixed mesh + 2 Hz visual TF; live cloud={self.live_cloud}; '
+            f'{self.cloud_status}. No control outputs.')
 
     def new_session(self, msg):
         if self.ground is not None and msg.data != self.session:
@@ -101,7 +106,8 @@ class IndoorDisplay(Node):
             # Never associate a pre-session body sample with the new origin.
             self.pose, self.odom_rx = None, 0.
             self.pending_cloud = None
-            self.clouds.clear()
+            if self.clouds is not None:
+                self.clouds.clear()
             self.cloud_stamp, self.cloud_header = None, None
         if self.session is not None and msg.data != self.session:
             deleted = Marker()
@@ -111,7 +117,8 @@ class IndoorDisplay(Node):
             self.model_pub.publish(deleted)
             self.last_mesh_state = None
             self.pending_cloud = None
-            self.clouds.clear()
+            if self.clouds is not None:
+                self.clouds.clear()
             self.pose, self.cloud_stamp, self.cloud_header = None, None, None
             self.valid, self.valid_rx = False, 0.
         self.session = msg.data
@@ -140,11 +147,13 @@ class IndoorDisplay(Node):
             self.get_logger().warning(str(exc))
 
     def cloud(self, raw):
+        if not self.live_cloud:
+            return
         self.pending_cloud = (raw, time.monotonic())
 
     def process_cloud(self):
         pending, self.pending_cloud = self.pending_cloud, None
-        if pending is None:
+        if not self.live_cloud or pending is None:
             return
         raw, received = pending
         msg = deserialize_message(raw, PointCloud2)
@@ -226,10 +235,11 @@ class IndoorDisplay(Node):
             'model': 'fixed standing; no joint telemetry',
             'pose': 'raw LIO with actual body<-LiDAR and IMU<-LiDAR transforms',
             'localization_valid': bool(valid), 'localization_status': self.reason,
-            'raw_odom_fresh': bool(fresh), 'cloud_fresh': now - self.cloud_rx < .5,
-            **self.cloud_status, 'points': self.clouds.count,
-            'input_decode_max_hz': self.input_decode_hz,
-            'cloud_publish_hz': 1. / self.cloud_publish_sec, 'model_tf_hz': 2.,
+            'raw_odom_fresh': bool(fresh), 'cloud_fresh': self.live_cloud and now - self.cloud_rx < .5,
+            **self.cloud_status, 'points': self.clouds.count if self.clouds is not None else 0,
+            'live_cloud_enabled': self.live_cloud,
+            'input_decode_max_hz': self.input_decode_hz if self.live_cloud else 0.,
+            'cloud_publish_hz': 1. / self.cloud_publish_sec if self.live_cloud else 0., 'model_tf_hz': 2.,
             'display_frame': GROUND if self.ground is not None else WORLD,
             'ground_world_z': self.ground.z if self.ground is not None else None,
             'ground_method': self.ground.method if self.ground is not None else None,
@@ -244,6 +254,8 @@ class IndoorDisplay(Node):
         self.model_subscribers = subscribers
 
     def draw_cloud(self):
+        if not self.live_cloud:
+            return
         points = self.clouds.snapshot(time.monotonic())
         out = PointCloud2()
         if self.cloud_header is not None:
@@ -262,8 +274,13 @@ class IndoorDisplay(Node):
 
 
 def main():
-    rclpy.init()
-    node = IndoorDisplay()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--no-live-cloud', action='store_true',
+                        help='Show model and TF without subscribing to or accumulating live point clouds')
+    options, ros_args = parser.parse_known_args()
+    rclpy.init(args=ros_args)
+    node = IndoorDisplay(live_cloud=not options.no_live_cloud)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

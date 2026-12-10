@@ -13,7 +13,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
 from louti_bringup.patrol_mission_core import CommandFeedback, Goal, Mission
-from louti_bringup.patrol_mission import plan_saved_route
+from louti_bringup.patrol_mission import plan_saved_route, prepare_saved_replay
 
 
 def node_method(name, namespace):
@@ -57,6 +57,90 @@ class SavedRouteWorkerTests(unittest.TestCase):
         np.testing.assert_array_equal(calls[1][0], goals[0].position)
         np.testing.assert_array_equal(calls[1][1], goals[1].position)
         self.assertIn('楼层之间没有已观测连通路线', str(caught.exception))
+
+
+class ContinuousReplayTests(unittest.TestCase):
+    def make_mission(self, path):
+        mission = Mission('survey-map', continuous=True)
+        mission.add('survey-map', {'floor_id':'floor_2', 'position':path[-1].tolist(), 'yaw':math.pi})
+        mission.begin('session', np.eye(4), path, goal_indices=[len(path)-1])
+        mission.activate()
+        return mission
+
+    def tick(self, mission, now, pose, **kwargs):
+        return mission.tick(now, pose, 0., (0., 0., 0.), armed=True, healthy=True,
+                            session='session', alignment=np.eye(4), **kwargs)
+
+    def test_continuous_route_never_dwells_and_stops_final_without_yaw_alignment(self):
+        path = line([0., 0., .4], [2., 0., 1.4], 31)
+        mission = self.make_mission(path)
+        for index, point in enumerate(path[:-1]):
+            command, enabled, disarm = self.tick(mission, index*.1, point)
+            self.assertEqual(mission.phase, 'running')
+            self.assertTrue(enabled)
+            self.assertFalse(disarm)
+        result = self.tick(mission, 3.1, path[-1], continuous_completed=True)
+        self.assertEqual(result, ((0., 0., 0.), False, True))
+        self.assertEqual(mission.phase, 'completed')
+        self.assertEqual(mission.index, 1)
+        self.assertIsNone(mission.reached_since)
+
+    def test_closed_survey_does_not_complete_at_start_and_requires_follower_completion(self):
+        outward = line([0., 0., .4], [2., 0., .4], 21)
+        path = np.vstack([outward, outward[-2::-1]])
+        mission = self.make_mission(path)
+        for index in range(10):
+            self.tick(mission, index*.1, path[0], continuous_completed=True)
+        self.assertEqual(mission.phase, 'running')
+        self.assertEqual(mission.index, 0)
+        for index, point in enumerate(path):
+            self.tick(mission, 2.+index*.1, point)
+        self.assertEqual(mission.phase, 'running')
+        self.tick(mission, 7., path[-1], continuous_completed=True)
+        self.assertEqual(mission.phase, 'completed')
+
+    def test_saved_replay_keeps_order_and_only_accepts_original_start(self):
+        points = line([1., 2., .4], [3., 4., 3.4], 41)
+        replay = SimpleNamespace(points=points)
+        result, indices = prepare_saved_replay(replay, points[0]+[.05, 0., 0.], .2)
+        np.testing.assert_array_equal(result, points)
+        self.assertIsNot(result, points)
+        self.assertEqual(indices, [40])
+        for start in (points[20], points[0]+[0., 0., .21]):
+            with self.assertRaisesRegex(ValueError, '原建图起点'):
+                prepare_saved_replay(replay, start, .4)
+
+    def test_replay_ready_requires_fresh_route_and_session_bound_status(self):
+        node = SimpleNamespace(execution_mode='replay', replay_route_id='route-A', session='session-A',
+            replay_status_rx=10., replay_status={'route_id':'route-A', 'session_id':'session-A',
+                                               'ready':True, 'reason':'ready'})
+        ready = node_method('replay_ready', {})
+        self.assertEqual(ready(node, 10.), (True, 'ready'))
+        self.assertFalse(ready(node, 10.51)[0])
+        for field, wrong in (('route_id','old-route'), ('session_id','old-session'), ('ready','true')):
+            previous = node.replay_status[field]
+            node.replay_status[field] = wrong
+            self.assertFalse(ready(node, 10.)[0])
+            node.replay_status[field] = previous
+
+    def test_replay_refuses_queue_changes_and_ambiguous_resume(self):
+        errors = []
+        node = SimpleNamespace(execution_mode='replay',
+            operator_error=lambda exc, **kwargs: errors.append(str(exc)))
+        action = node_method('on_action', {'json':json})
+        for name in ('clear', 'undo', 'load:last_session', 'save:overwrite', 'resume'):
+            action(node, SimpleNamespace(data=name))
+            self.assertIn('连续', errors[-1])
+        node_method('on_goal', {})(node, SimpleNamespace(data='{}'))
+        self.assertIn('无需添加中间目标', errors[-1])
+
+    def test_paused_replay_cannot_restart_from_an_arbitrary_saved_progress(self):
+        path = line([0., 0., .4], [2., 0., .4], 21)
+        mission = self.make_mission(path)
+        mission.pause()
+        self.assertEqual(self.tick(mission, 1., path[0]), ((0., 0., 0.), False, False))
+        with self.assertRaisesRegex(ValueError, '中途恢复'):
+            mission.begin('session', np.eye(4), path, resume=True)
 
 
 class MissionTests(unittest.TestCase):
@@ -204,6 +288,7 @@ class MissionTests(unittest.TestCase):
         def twist():
             return SimpleNamespace(linear=SimpleNamespace(x=0., y=0.), angular=SimpleNamespace(z=0.))
         node = SimpleNamespace(mission=self.mission, last_tick=1.,
+            execution_mode='patrol', replay_ready=lambda now: (True, ''),
             reap_scan=lambda now: None, arm_future=SimpleNamespace(done=lambda: True),
             arm_accepted_at=1., request_disarm=lambda: stops.append(True), armed=False,
             pending_start=None, healthy=lambda now: False, ownership_valid=lambda: True,
@@ -258,6 +343,7 @@ class MissionTests(unittest.TestCase):
         mission = Mission('map-A')
         mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
         node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+            body_status='', body_status_rx=-math.inf,
             pose=np.eye(4), session='s', body_valid=True, body_valid_rx=10., pose_rx=10.,
             pose_stamp=100., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
             map_status={'map_id': 'map-A', 'session_id': 's', 'seed_floor': None,
@@ -274,6 +360,7 @@ class MissionTests(unittest.TestCase):
         mission = Mission('map-A')
         mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
         node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+            body_status='', body_status_rx=-math.inf,
             pose=None, session='s', body_valid=False, body_valid_rx=0., pose_rx=0.,
             pose_stamp=0., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
             map_status={'map_id': 'map-A', 'session_id': 's', 'seed_floor': None,
@@ -288,10 +375,48 @@ class MissionTests(unittest.TestCase):
         self.assertIsNone(node.pose)
         self.assertFalse(node.map_valid)
 
+    def test_fresh_upstream_fault_is_in_start_rejection_but_stale_fault_is_not_current(self):
+        mission = Mission('map-A')
+        mission.add('map-A', {'floor_id':'floor_1', 'position':[0., 0., .4], 'yaw':0.})
+        node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+            body_status='FAST-LIO odometry stream or source timed out', body_status_rx=9.8,
+            pose=None, session='s', body_valid=False, body_valid_rx=10., pose_rx=0., pose_stamp=0.,
+            map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
+            map_status={'map_id':'map-A', 'session_id':'s', 'seed_floor':None,
+                        'initial_pose_mode':'saved-start', 'seed_status':'absent'},
+            map_valid=False, map_valid_rx=10., alignment=None, alignment_rx=0.,
+            ownership_valid=lambda: True)
+        blockers_method = node_method('start_blockers', {})
+        errors = []
+        node.start_blockers = lambda now: blockers_method(node, now)
+        node.operator_error = lambda exc, **kwargs: errors.append((str(exc), kwargs))
+        action = node_method('on_action', {'time':SimpleNamespace(monotonic=lambda:10.), 'json':json})
+        for pose in (None, np.eye(4)):
+            node.pose = pose
+            action(node, SimpleNamespace(data='start'))
+            self.assertIn('上游里程计状态：FAST-LIO odometry stream or source timed out', errors[-1][0])
+            self.assertIn('先恢复实时机身位姿', errors[-1][0])
+            self.assertNotIn('随后自动', errors[-1][0])
+            self.assertFalse(node.body_valid)
+        node.body_status_rx = 9.49
+        action(node, SimpleNamespace(data='start'))
+        self.assertNotIn('timed out', errors[-1][0])
+        self.assertIn('等待', errors[-1][0])
+
+    def test_body_status_callback_only_records_diagnostic_text_and_receipt_time(self):
+        node = SimpleNamespace(body_status='', body_status_rx=0., body_valid=False, pose=None)
+        node_method('on_body_status', {'time':SimpleNamespace(monotonic=lambda:10.)})(
+            node, SimpleNamespace(data='  Sensor clock invalid  '))
+        self.assertEqual(node.body_status, 'Sensor clock invalid')
+        self.assertEqual(node.body_status_rx, 10.)
+        self.assertFalse(node.body_valid)
+        self.assertIsNone(node.pose)
+
     def test_seed_rejection_reports_latest_error_in_manual_and_saved_start_modes(self):
         mission = Mission('map-A')
         mission.add('map-A', {'floor_id': 'floor_1', 'position': [0, 0, .4], 'yaw': 0.})
         node = SimpleNamespace(mission=mission, arm_future=None, armed=False, armed_rx=10.,
+            body_status='', body_status_rx=-math.inf,
             pose=np.eye(4), session='s', body_valid=True, body_valid_rx=10., pose_rx=10.,
             pose_stamp=100., map=SimpleNamespace(map_id='map-A'), map_status_rx=10.,
             map_status={}, map_valid=False, map_valid_rx=10., alignment=None, alignment_rx=0.,

@@ -103,13 +103,16 @@ class Goal:
 
 class Mission:
     def __init__(self, map_id, *, corridor=.20, position_tolerance=.12,
-                 yaw_tolerance=.10, max_yaw=.35, dwell=.6):
+                 yaw_tolerance=.10, max_yaw=.35, dwell=.6, continuous=False):
         if not isinstance(map_id, str) or not map_id:
             raise ValueError('A persistent map identity is required')
         if not (.05 <= corridor <= .4 and .03 <= position_tolerance <= corridor
                 and .02 <= yaw_tolerance <= .3 and 0 < max_yaw <= .8 and .2 <= dwell <= 3.):
             raise ValueError('Invalid patrol tolerances')
         self.map_id = map_id
+        if type(continuous) is not bool:
+            raise ValueError('continuous must be a boolean')
+        self.continuous = continuous
         self.corridor, self.position_tolerance = corridor, position_tolerance
         self.yaw_tolerance, self.max_yaw, self.dwell = yaw_tolerance, max_yaw, dwell
         self.goals = []
@@ -156,6 +159,8 @@ class Mission:
             raise ValueError('已有巡检运行，请先暂停')
         if not self.goals:
             raise ValueError('请先添加目标')
+        if self.continuous and (len(self.goals) != 1 or resume):
+            raise ValueError('连续轨迹仅允许一个最终终点；中途恢复需要保存有序进度，当前请回起点重新开始')
         index = self.index if resume else 0
         if index >= len(self.goals):
             raise ValueError('全部目标已完成；使用 start 从当前位置重新巡检')
@@ -203,7 +208,7 @@ class Mission:
     def activate(self):
         if self.phase != 'ready':
             raise ValueError('Only an explicitly prepared mission can acquire motion')
-        self.phase, self.reason = 'running', '按队列巡检中'
+        self.phase, self.reason = 'running', ('连续回放建图轨迹，中途不停车' if self.continuous else '按队列巡检中')
 
     def pause(self, reason='操作者暂停；继续需要明确点击 resume'):
         self.phase, self.reason = 'paused', reason
@@ -233,7 +238,8 @@ class Mission:
             return False, '无效的地图位姿或坐标变换'
         return True, 'ready'
 
-    def tick(self, now, position, yaw, scan_command, *, armed, healthy, session, alignment):
+    def tick(self, now, position, yaw, scan_command, *, armed, healthy, session, alignment,
+             continuous_completed=False):
         """Return (vx, vy, yaw_rate), scan_execution_enabled, request_disarm."""
         zero = (0., 0., 0.)
         if self.phase not in ('running', 'aligning'):
@@ -265,7 +271,13 @@ class Mission:
         near_goal_index = progress_m >= goal_m-self.position_tolerance-1e-6
         distance = float(np.linalg.norm(target-position))
         if self.phase == 'running' and distance <= self.position_tolerance and near_goal_index:
-            self.phase, self.reason, self.reached_since = 'aligning', '已到达目标，正在对齐朝向', None
+            if self.continuous:
+                if continuous_completed is True:
+                    self.index = len(self.goals)
+                    self.phase, self.reason = 'completed', '已按保存顺序到达建图轨迹终点，运动已停止'
+                    return zero, False, True
+            else:
+                self.phase, self.reason, self.reached_since = 'aligning', '已到达目标，正在对齐朝向', None
         if self.phase == 'aligning':
             if distance > self.position_tolerance * 1.5:
                 self.fault('朝向对齐时位置离开目标范围')
@@ -303,6 +315,7 @@ class Mission:
         return {'schema': 1, 'map_id': self.map_id, 'phase': self.phase,
                 'reason': self.reason, 'completed': self.index, 'index': self.index, 'total': len(self.goals),
                 'path_progress': self.progress,
+                'continuous': self.continuous,
                 'goals': [{**goal.as_dict(), 'completed': i < self.index} for i, goal in enumerate(self.goals)],
                 'session_id': self.session, 'automatic_rearm': False}
 

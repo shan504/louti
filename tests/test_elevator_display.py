@@ -78,6 +78,15 @@ class ElevatorDisplayTests(unittest.TestCase):
         self.assertFalse(options['cloud_status']['pose_graph_reprojection'])
         self.assertFalse(options['cloud_status']['terrain_flattening'])
 
+    def test_patrol_model_only_factory_skips_dense_store_allocation(self):
+        with patch.dict(sys.modules, {'indoor_display': SimpleNamespace(
+                IndoorDisplay=lambda **kwargs: kwargs)}), patch.object(display, 'ElevatorDenseCloud',
+                    side_effect=AssertionError('Dense store must not be allocated')):
+            options = display.create_display_node(patrol=True, live_cloud=False)
+        self.assertTrue(options['require_map_localization'])
+        self.assertFalse(options['live_cloud'])
+        self.assertIsNone(options['clouds'])
+
 
 if __name__ == '__main__':
     unittest.main()

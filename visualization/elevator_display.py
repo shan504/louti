@@ -41,11 +41,12 @@ class ElevatorDenseCloud:
         return self.display.display_points()
 
 
-def create_display_node(*, patrol=False):
+def create_display_node(*, patrol=False, live_cloud=True):
     from indoor_display import IndoorDisplay
 
     return IndoorDisplay(
-        node_name='louti_elevator_display', clouds=ElevatorDenseCloud(),
+        node_name='louti_elevator_display', clouds=ElevatorDenseCloud() if live_cloud else None,
+        live_cloud=live_cloud,
         ground_state_dir='/display-state',
         require_map_localization=patrol,
         input_decode_hz=10., cloud_publish_sec=3.5,
@@ -63,9 +64,11 @@ def main():
     import rclpy
     parser = argparse.ArgumentParser()
     parser.add_argument('--patrol', action='store_true')
+    parser.add_argument('--no-live-cloud', action='store_true',
+                        help='Show the Go2 model and TF only; do not subscribe to or accumulate live point clouds')
     args, ros_args = parser.parse_known_args()
     rclpy.init(args=ros_args)
-    node = create_display_node(patrol=args.patrol)
+    node = create_display_node(patrol=args.patrol, live_cloud=not args.no_live_cloud)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

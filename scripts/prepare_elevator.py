@@ -42,7 +42,9 @@ def read_yaml(path):
     return data
 
 
-def prepare(root=ROOT, robot_config=None):
+def prepare(root=ROOT, robot_config=None, *, profile='mapping'):
+    if profile not in ('mapping', 'replay'):
+        raise ValueError('Elevator runtime profile must be mapping or replay')
     root = Path(root).resolve()
     config = root / 'config'
     for folder in (config, config / 'local', config / 'local/elevator'):
@@ -85,6 +87,28 @@ def prepare(root=ROOT, robot_config=None):
     runtime['downsample']['blind'] = blind
     runtime['downsample']['point_filter_num'] = point_filter
     runtime['pub']['lidar_frequency'] = frequency
+
+    if profile == 'replay':
+        # A saved-map replay consumes live scans but does not create a second
+        # mapping archive. At 10 Hz a Livox frame covers twice the original
+        # 20 Hz interval: thin input points as well as reducing update cadence.
+        # Upstream adaptive.target_points is POINTS/SECOND (LidarPipeline.cpp),
+        # giving approximately 1000 matching points per 10 Hz update here.
+        runtime['pub']['lidar_frequency'] = 10.0
+        runtime['downsample']['point_filter_num'] = max(point_filter, 4)
+        runtime['downsample']['adaptive']['target_points'] = min(
+            float(runtime['downsample']['adaptive']['target_points']), 10000.0)
+        runtime['pcd_save']['every_n_frame_save'] = -1
+        runtime['pcd_save']['global_map_save_enable'] = False
+        runtime['pub']['global_map_pub_enable'] = False
+        runtime['pub']['ikdtree_pub_enable'] = False
+        # This is only the duplicate diagnostic cloud. Our registered cloud,
+        # odometry, and the raw IMU remain available to their normal consumers.
+        runtime['pub']['clouds_lidar_pub_every_n'] = 10
+        logging['log']['file']['enabled'] = False
+        for channel in logging['log']['file'].values():
+            if isinstance(channel, dict) and 'enabled' in channel:
+                channel['enabled'] = False
 
     livox = json.loads(driver_path.read_text())
     validate_livox(livox)
@@ -137,14 +161,18 @@ def prepare(root=ROOT, robot_config=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--robot-config', type=Path, default=ROOT / 'config/local/robot.yaml')
+    parser.add_argument('--profile', choices=('mapping', 'replay'), default='mapping')
     args = parser.parse_args()
     try:
-        output = prepare(ROOT, args.robot_config)
+        output = prepare(ROOT, args.robot_config, profile=args.profile)
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
         parser.exit(1, str(exc) + '\n')
     print('Prepared independent Elevator-LIO configuration: ' + str(output))
     print('Mount it at share/lio/yaml; config_path=root_config.yaml.')
-    print('Mount this run\'s map/log folders at source lio/PCD and lio/temp; preserve graceful shutdown for PCD saving.')
+    if args.profile == 'replay':
+        print('Replay profile: 10 Hz live LiDAR; no PCD/map accumulation or file logs; source timestamps and safety limits unchanged.')
+    else:
+        print('Mount this run\'s map/log folders at source lio/PCD and lio/temp; preserve graceful shutdown for PCD saving.')
 
 
 if __name__ == '__main__':

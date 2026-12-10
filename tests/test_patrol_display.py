@@ -1,8 +1,14 @@
 import importlib.util
+import ast
+import copy
+import json
+import time
+from array import array
 from pathlib import Path
 import unittest
 import tempfile
 import sys
+from types import SimpleNamespace
 import numpy as np
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -227,6 +233,67 @@ class OperatorSummaryTests(unittest.TestCase):
         message = display.operator_error_text('Click in the floor navigation panel with frame louti_selected_floor')
         self.assertIn('右侧', message)
         self.assertIn('发布点位', message)
+
+    def test_replay_summary_has_no_floor_click_or_clock_calibration_instructions(self):
+        self.ui = display.OperatorSummary(self.selection, replay=True)
+        self.ready()
+        state, queue, feedback = self.ui.texts(10.1)
+        self.assertIn('轨迹回放', state)
+        self.assertIn('保存轨迹连续执行', queue)
+        self.assertNotIn('点选：', state)
+        self.assertNotIn('点位置', queue)
+        self.assertNotIn('楼层', feedback)
+
+    def test_replay_node_skips_clock_server_live_cloud_and_floor_preparation(self):
+        tree = ast.parse((ROOT/'visualization/patrol_display.py').read_text())
+        cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == 'PatrolDisplay')
+        class Node:
+            def __init__(self, name):
+                self.subscriptions, self.publications = [], []
+            def get_clock(self):
+                return SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10_000_000_000,
+                    to_msg=lambda: SimpleNamespace(sec=10,nanosec=0)))
+            def create_publisher(self, kind, topic, *args, **kwargs):
+                return SimpleNamespace(publish=lambda msg: self.publications.append((topic,msg)),
+                                       get_subscription_count=lambda: 1)
+            def create_subscription(self, kind, topic, callback, *args, **kwargs):
+                self.subscriptions.append(topic)
+            def create_timer(self, *_args):
+                pass
+        def forbidden(*args, **kwargs):
+            self.fail('Replay display must not create a click clock, floor map or live cloud')
+        def transform_message():
+            return SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0,nanosec=0)),
+                transform=SimpleNamespace(translation=SimpleNamespace(),rotation=SimpleNamespace()))
+        class PointField(SimpleNamespace):
+            FLOAT32=7
+        namespace = {'Node':Node,'options':SimpleNamespace(replay=True),'saved_map':TestMap(),
+            'FloorSelection':display.FloorSelection,'OperatorSummary':display.OperatorSummary,
+            'OperatorClock':forbidden,'MAP_FRAME':display.MAP_FRAME,'GROUND_FRAME':display.GROUND_FRAME,
+            'FLOOR_FRAME':display.FLOOR_FRAME,'PREFIX':display.PREFIX,'bounded_points':display.bounded_points,
+            'PointCloud2':lambda:SimpleNamespace(header=SimpleNamespace()),'PointField':PointField,
+            'TransformStamped':transform_message,'TFMessage':lambda **kw:SimpleNamespace(**kw),
+            'String':SimpleNamespace,'MarkerArray':object,'OccupancyGrid':object,
+            'PoseWithCovarianceStamped':object,'PoseStamped':object,'Bool':object,'Odometry':object,
+            'QoSProfile':lambda **kw:kw,'DurabilityPolicy':SimpleNamespace(TRANSIENT_LOCAL=1),
+            'ReliabilityPolicy':SimpleNamespace(BEST_EFFORT=1),'qos_profile_sensor_data':object(),
+            'np':np,'array':array,'json':json,'time':time,'copy':copy}
+        exec(compile(ast.Module(body=[cls],type_ignores=[]),'<patrol-display>', 'exec'),namespace)
+        node_type=namespace['PatrolDisplay']
+        node_type.refresh_floor=forbidden
+        node_type.draw_live=forbidden
+        node=node_type()
+        node.tick()
+        self.assertIsNone(node.operator_clock)
+        self.assertNotIn('/louti/lio/cloud_registered',node.subscriptions)
+        self.assertNotIn('/louti/patrol/goal',node.subscriptions)
+        self.assertNotIn('/louti/patrol/initialpose',node.subscriptions)
+        self.assertNotIn('/louti/patrol/floor',node.subscriptions)
+        published=[topic for topic,_ in node.publications]
+        self.assertIn('/louti/patrol/map_cloud',published)
+        self.assertIn('/louti/patrol/tf',published)
+        self.assertNotIn('/louti/patrol/floor_cloud',published)
+        self.assertNotIn('/louti/patrol/floor_live_cloud',published)
 
     def test_outside_walkable_rejection_keeps_measured_nearest_cell_details(self):
         detail = '二楼：点击 (1.2,3.4)；最近可选位置 (0.2,0.3)，距离 3.26 米，超过 0.35 米范围。'

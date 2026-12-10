@@ -1,0 +1,137 @@
+{
+  "configById": {
+    "3D!g2initial": {
+      "followTf": "louti_map_ground",
+      "followMode": "follow-none",
+      "cameraState": {
+        "perspective": true,
+        "distance": 12,
+        "phi": 55,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "scene": {
+        "backgroundColor": "#15191d",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 0.3,
+          "lineWidth": 0
+        }
+      },
+      "transforms": {},
+      "topics": {
+        "/louti/patrol/map_cloud": {
+          "visible": true,
+          "pointSize": 1.2,
+          "colorMode": "colormap",
+          "colorField": "z",
+          "colorMap": "turbo",
+          "decayTime": 0
+        },
+        "/louti/visualization/go2_model": {
+          "visible": true
+        },
+        "/louti/patrol/route": {
+          "visible": true,
+          "lineWidth": 0.04
+        }
+      },
+      "layers": {},
+      "imageMode": {},
+      "fixedFrame": "louti_map_ground",
+      "foxglovePanelTitle": "已保存地图 · Go2 · 连续轨迹回放"
+    },
+    "Markdown!louti_state": {
+      "renderMode": "message",
+      "messagePath": "/louti/patrol/ui_state.data",
+      "fontSize": 18,
+      "foxglovePanelTitle": "轨迹回放状态"
+    },
+    "Markdown!louti_feedback": {
+      "renderMode": "message",
+      "messagePath": "/louti/patrol/ui_feedback.data",
+      "fontSize": 17,
+      "foxglovePanelTitle": "开始 / 暂停 / 取消：操作回执"
+    },
+    "Publish!g2enable": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"start\"}",
+      "advancedView": false,
+      "buttonText": "开始回放",
+      "buttonTooltip": "定位与路线检查通过后沿已保存轨迹运动",
+      "buttonColor": "#227b3a",
+      "foxglovePanelTitle": "开始"
+    },
+    "Publish!g2stop": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"pause\"}",
+      "advancedView": false,
+      "buttonText": "暂停运动",
+      "buttonTooltip": "暂停运动",
+      "buttonColor": "#c52430",
+      "foxglovePanelTitle": "暂停"
+    },
+    "Publish!g2cancel": {
+      "topicName": "/louti/patrol/action",
+      "datatype": "std_msgs/msg/String",
+      "value": "{\"data\": \"cancel\"}",
+      "advancedView": false,
+      "buttonText": "取消回放",
+      "buttonTooltip": "取消巡检",
+      "buttonColor": "#b76b12",
+      "foxglovePanelTitle": "取消"
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "first": {
+      "first": "Markdown!louti_state",
+      "second": "Markdown!louti_feedback",
+      "direction": "row",
+      "splitPercentage": 55
+    },
+    "second": {
+      "first": "3D!g2initial",
+      "second": {
+        "first": "Publish!g2enable",
+        "second": {
+          "first": "Publish!g2stop",
+          "second": "Publish!g2cancel",
+          "direction": "row",
+          "splitPercentage": 50
+        },
+        "direction": "row",
+        "splitPercentage": 33.333333
+      },
+      "direction": "column",
+      "splitPercentage": 80
+    },
+    "direction": "column",
+    "splitPercentage": 22
+  }
+}

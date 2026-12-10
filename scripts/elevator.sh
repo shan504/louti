@@ -24,6 +24,9 @@ case "$1" in
       -t "$image" -f "$root/docker/Dockerfile.elevator" "$root"
     ;;
   start)
+    runtime_profile="${LOUTI_RUNTIME_PROFILE:-mapping}"
+    [[ "$runtime_profile" == mapping || "$runtime_profile" == replay ]] \
+      || die 'LOUTI_RUNTIME_PROFILE must be mapping or replay.'
     mkdir -p "$root/runtime/elevator"
     exec 9>"$root/runtime/elevator/start.lock"
     flock -n 9 || die 'Another indoor start is in progress.'
@@ -40,7 +43,7 @@ case "$1" in
     command -v ss >/dev/null || die 'ss is needed to check the physical LiDAR receive ports.'
     sockets="$(ss -H -u -a -n '( sport = :56101 or sport = :56201 or sport = :56301 or sport = :56401 or sport = :56501 )')"
     [[ -z "$sockets" ]] || die 'MID360S receive ports are occupied. No existing driver was stopped.'
-    /usr/bin/python3 "$root/scripts/prepare_elevator.py"
+    /usr/bin/python3 "$root/scripts/prepare_elevator.py" --profile "$runtime_profile"
     bash "$root/scripts/setup.sh" --no-build
     # This Go2's proven wired MID360S path needs a secondary host address and
     # a sensor-only route. Never replace eth0's Go2 address or the Wi-Fi route.
@@ -55,6 +58,7 @@ case "$1" in
     fi
     docker run -d --name "$container" --label io.louti.project=shan504/louti \
       --label io.louti.backend=elevator --label "io.louti.run=$run" \
+      --label "io.louti.profile=$runtime_profile" \
       --init --network host --ipc host --cap-drop=ALL --security-opt=no-new-privileges \
       --user "$(id -u):$(id -g)" --stop-signal SIGINT \
       --log-opt max-size=20m --log-opt max-file=3 \
@@ -69,7 +73,11 @@ case "$1" in
       --mount "type=bind,src=$root/docker/elevator-entrypoint.sh,dst=/usr/local/bin/louti-entrypoint,readonly" \
       --entrypoint /bin/bash "$image" /usr/local/bin/louti-entrypoint \
       ros2 launch /project-code/src/louti_bringup/launch/elevator.launch.py
-    printf 'Elevator-LIO started DISARMED. Map archive: %s\n' "$run"
+    if [[ "$runtime_profile" == replay ]]; then
+      printf 'Elevator-LIO replay started DISARMED: 10 Hz, no PCD/map recording. Session: %s\n' "$run"
+    else
+      printf 'Elevator-LIO started DISARMED. Map archive: %s\n' "$run"
+    fi
     printf '%s\n' 'Keep Go2 stationary during IMU initialization; use scripts/elevator.sh logs.'
     ;;
   view)
