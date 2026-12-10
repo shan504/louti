@@ -1,0 +1,113 @@
+# Derived from https://github.com/xiaofan4122/Elevator-LIO/blob/48687967aaf20d5fa5f66195dd4e4e9b85849bc1/yaml/runtime/mapping.yaml
+# Upstream SHA256: ba7e6024f811d2a0db468b5e7889d5ea6d1395ffcda3a253475d85bde01a7883
+# Upstream license: GPL-2.0-or-later; indoor Go2 configuration adaptations.
+# Full dedistorted processed scans: PCD/<session>/<source_stamp>.pcd, every frame.
+# These retain XYZ; upstream point_filter_num/blind still apply before deskew.
+# stairs_keypoints.pcd is a separate 1 Hz matched-point map, merged at 0.1 m.
+# registered_cloud_topic is a ROS parameter, set by launch to /louti/lio/cloud_registered.
+# prepare_elevator.py copies the existing point filter, blind and scan rate.
+downsample:
+  point_filter_num: 2
+  blind: 0.8
+  use_box_blind: false
+  box_corner:
+    box_corner_x:
+    - -0.7
+    - 0.1
+    box_corner_y:
+    - -0.3
+    - 0.3
+    box_corner_z:
+    - -0.4
+    - 0.4
+  filter_size: 0.1
+  adaptive:
+    enable: true
+    target_points: 20000
+    alpha: 1.2
+    min_voxel: 0.05
+    max_voxel: 0.8
+map:
+  local_map_cube_len: 1500.0
+relocation:
+  relocation_enable: false
+  pcd_load_name: unused_stairs_map.pcd
+pcd_save:
+  global_map_save_enable: true
+  every_n_frame_save: 1
+  timestamp_prefix: true
+  pcd_save_name: stairs_keypoints.pcd
+pub:
+  global_map_pub_enable: false
+  ikdtree_pub_enable: false
+  clouds_lidar_pub_every_n: 1
+  high_frequency_odom: false
+  lidar_frequency: 20.0
+topic_pub:
+  clouds_lidar_topic_name: /louti/elevator/clouds_lidar
+  clouds_lidar_effect_topic_name: /louti/elevator/clouds_lidar_effect
+  clouds_lidar_reject_topic_name: /louti/elevator/clouds_lidar_reject
+  global_map_topic_name: /louti/elevator/global_map
+  ikdtree_topic_name: /louti/elevator/ikdtree
+  odom_imu_topic_name: /louti/lio/odometry
+  odom_vehicle_topic_name: /louti/elevator/odom_vehicle
+elevator:
+  enable: false
+  self_exit_detector: false
+  door_detector:
+    enable: false
+    dist_threshold: 3.0
+    time_threshold: 2.0
+    filter_percent: 0.06
+    cooldown_time: 5.0
+    accumulate:
+      enable: true
+      window_s: 0.1
+  strong_prior_enable: false
+  strong_prior_acc_var: 0.001
+  zupt:
+    enable: false
+    waiting:
+      enable: false
+      period_s: 3.0
+      vz_abs_thresh: 0.1
+      az_abs_thresh: 0.1
+  exit_icp_z:
+    enable: false
+    max_correction_m: 0.3
+    max_iterations: 5
+    min_effective_points: 20
+    min_information_ratio: 0.1
+    max_neighbor_distance_m: 0.5
+    min_abs_normal_z: 0.7
+    max_residual_m: 0.3
+    converge_m: 0.001
+  exit_cov_jacobian:
+    enable: true
+  rebuild_map_on_exit:
+    enable: false
+    frames: 5
+    min_points: 2000
+wheel:
+  wheel_enable: false
+estimator:
+  lidar_update_mode: pose6
+  online_gravity_estimation_enable: false
+  imu_input_noise:
+    acc_variance: 0.0001
+    gyro_variance: 1.0e-05
+  lidar_ieskf:
+    refresh_residual: true
+    max_iterations: 4
+    converge_rot_rad: 0.001
+    converge_pos_m: 0.001
+    rematch_rot_rad: 0.002
+    rematch_pos_m: 0.002
+  ikdtree_match:
+    knn: 5
+    plane_fit_rmse_threshold: 0.05
+    neighbor_max_dist2: 5.0
+    gate_mode: linear_range
+    score_min: 0.95
+    match_thresh_base: 0.03
+    match_thresh_scale: 0.01

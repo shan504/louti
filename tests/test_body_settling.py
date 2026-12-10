@@ -1,4 +1,4 @@
-"""Exercise bounded startup and irreversible live odometry timing failures."""
+"""Exercise bounded startup, temporary timing gaps and semantic fault latches."""
 from pathlib import Path
 import sys
 import unittest
@@ -70,34 +70,67 @@ class BodySettlingTests(unittest.TestCase):
         self.assertTrue(self.sample(clock, 101.))
         self.assertEqual(clock.started, 201.)
 
-    def test_runtime_stale_or_future_fault_never_returns_to_startup(self):
+    def test_runtime_bad_age_temporarily_pauses_and_requires_full_resettling(self):
         for age in (.388, -.11):
             with self.subTest(age=age):
                 clock = self.ready()
                 # Keep a strictly advancing source stamp even for the stale case.
                 self.assertFalse(self.sample(clock, 1.5, age=age))
-                self.assertTrue(clock.fault)
+                self.assertFalse(clock.fault)
+                self.assertFalse(clock.ready)
+                self.assertTrue(clock.ever_ready)
+                for i in range(20):
+                    self.assertTrue(self.sample(clock, 1.6 + i * .05))
+                    self.assertFalse(clock.ready)
+                self.assertTrue(self.sample(clock, 2.65))
                 self.assertTrue(clock.ready)
-                self.assertFalse(self.sample(clock, 1.55))
 
     def test_health_checks_current_source_age_not_only_receipt_age(self):
         clock = self.ready()
         self.assertFalse(clock.healthy(1001.21, 101.21, True))
-        self.assertIn('source became stale', clock.fault)
-        self.assertFalse(self.sample(clock, 1.22))
+        self.assertIn('source became stale', clock.reason)
+        self.assertFalse(clock.fault)
+        self.assertFalse(clock.ready)
+        self.assertTrue(self.sample(clock, 1.22))
+        self.assertEqual(clock.good, 1)
 
     def test_callback_detects_source_expiry_missed_by_health_timer(self):
         clock = self.ready()
         # The previous stamp is 1000.9; this arrives .21 s later with a fresh
         # new stamp, but the old source already expired between callbacks.
-        self.assertFalse(self.sample(clock, 1.21))
-        self.assertIn('source timed out', clock.fault)
+        self.assertTrue(self.sample(clock, 1.21))
+        self.assertFalse(clock.fault)
+        self.assertFalse(clock.ready)
+        self.assertEqual(clock.good, 1)
 
-    def test_runtime_clock_failure_is_latched(self):
+    def test_runtime_missing_clock_heartbeat_is_temporary(self):
         clock = self.ready()
         self.assertFalse(clock.healthy(1001.01, 101.01, False))
-        self.assertIn('Sensor clock', clock.fault)
-        self.assertFalse(self.sample(clock, 1.02))
+        self.assertIn('Sensor clock', clock.reason)
+        self.assertFalse(clock.fault)
+        self.assertTrue(self.sample(clock, 1.02))
+        self.assertFalse(clock.ready)
+
+    def test_after_first_ready_recovery_is_not_subject_to_first_start_deadline(self):
+        clock = self.ready()
+        self.assertFalse(clock.healthy(1020., 120., False))
+        self.assertFalse(clock.fault)
+        for i in range(22):
+            self.assertTrue(self.sample(clock, 20.1 + i * .05))
+        self.assertTrue(clock.ready)
+
+    def test_rollback_watermark_survives_temporary_gap(self):
+        clock = self.ready()
+        clock.healthy(1001.21, 101.21, True)
+        self.assertFalse(clock.observe(1000.9, 1001.22, 101.22, True))
+        self.assertIn('timestamp reset', clock.fault)
+        self.assertFalse(self.sample(clock, 2.))
+
+    def test_true_ros_clock_jump_is_permanent(self):
+        clock = self.ready()
+        self.assertFalse(clock.healthy(1010., 101.01, True))
+        self.assertIn('ROS clock jumped', clock.fault)
+        self.assertFalse(self.sample(clock, 11.))
 
     def test_timestamp_reset_remains_fault_before_first_ready(self):
         clock = BodySettling()

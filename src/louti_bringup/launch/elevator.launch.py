@@ -1,0 +1,53 @@
+"""Elevator-LIO + existing independent SCAN/Go2 interfaces; starts disarmed."""
+from pathlib import Path
+import yaml
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler, EmitEvent
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from louti_bringup.configuration import robot_config
+
+
+def setup(context):
+    cfg = robot_config(LaunchConfiguration('config_file').perform(context))
+    mapping = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
+    mount = __import__('json').loads(Path(cfg['body_from_lidar_file']).read_text())
+    frame = mount.get('child', mount.get('child_frame_id', '')).lstrip('/')
+    if not frame:
+        raise ValueError('Actual LiDAR calibration frame is required')
+    driver = Node(package='livox_ros_driver2', executable='livox_ros_driver2_node',
+        name='louti_livox_driver', output='screen', parameters=[{
+            'xfer_format': 1, 'multi_topic': 0, 'data_src': 0, 'publish_freq': 20.0,
+            'output_data_type': 0, 'frame_id': frame,
+            'user_config_path': '/project-config/local/elevator/livox.json',
+        }], remappings=[('/livox/lidar', '/louti/raw/lidar'), ('/livox/imu', '/louti/raw/imu')])
+    clock = Node(package='louti_bringup', executable='sensor_clock', output='screen')
+    lio = Node(package='lio', executable='lio', name='louti_elevator_lio', output='screen',
+        sigterm_timeout='50', sigkill_timeout='5',
+        parameters=[{'config_path': 'root_config.yaml', 'world_frame': 'louti_world',
+                     'imu_frame': 'louti_imu', 'lidar_frame': 'louti_lidar',
+                     'body_frame': 'louti_elevator_body',
+                     'registered_cloud_topic': '/louti/lio/cloud_registered'}],
+        remappings=[('/tf', '/louti/tf'), ('/tf_static', '/louti/tf_static'),
+                    ('~/path_topic_name', '/louti/lio/path')])
+    adapter = Node(package='louti_bringup', executable='body_adapter', output='screen', parameters=[{
+        'body_from_lidar_file': cfg['body_from_lidar_file'],
+        'imu_from_lidar_translation': [float(v) for v in mapping['extrinsic_T']],
+        'imu_from_lidar_rotation': [float(v) for v in mapping['extrinsic_R']],
+    }])
+    gate = Node(package='louti_bringup', executable='control_gate', output='screen', parameters=[{
+        key: cfg[key] for key in ('max_vx', 'max_vy', 'max_yaw')
+    }])
+    nodes = [driver, clock, lio, adapter, gate]
+    handlers = [RegisterEventHandler(OnProcessExit(target_action=node,
+        on_exit=[EmitEvent(event=Shutdown(reason='Indoor essential process exited'))])) for node in nodes]
+    return handlers + nodes
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument('config_file', default_value='/project-config/local/robot.yaml'),
+        OpaqueFunction(function=setup),
+    ])

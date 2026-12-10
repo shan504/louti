@@ -1,0 +1,207 @@
+# Elevator-LIO output-only integration for shan504/louti.
+# Base: 48687967aaf20d5fa5f66195dd4e4e9b85849bc1 (GPL-2.0-or-later).
+# Adds a source-timed registered cloud and configurable ROS frame names.
+# No estimator, input-time, map, or upstream persistence algorithm changes.
+diff --git a/include/support/LIONode.h b/include/support/LIONode.h
+--- a/include/support/LIONode.h
++++ b/include/support/LIONode.h
+@@ -74,6 +74,7 @@
+     void publish_imu_odometry(State state, double stamp_sec = -1.0);
+     void publish_body_odometry(State state, double stamp_sec = -1.0);
+     void publish_Dedistort_clouds_lidar(const PointCloudXYZI::Ptr &cloud);
++    void publish_registered_cloud(const PointCloudXYZI::Ptr &cloud, const State &state, double stamp_sec);
+     void publish_Effect_clouds_lidar(const PointCloudXYZI::Ptr &cloud);
+     void publish_Rejected_clouds_lidar(const PointCloudXYZI::Ptr &cloud);
+     void publishStaticTransform();
+@@ -93,6 +94,8 @@
+ 
+ 
+     std::shared_ptr<lio_ros::Node> node_;
++    std::string world_frame_, imu_frame_, lidar_frame_, body_frame_;
++    lio_ros::Publisher<lio_ros::PointCloud2> registered_cloud_pub_;
+     lio_ros::Publisher<lio_ros::PointCloud2> clouds_lidar_pub_;
+     lio_ros::Publisher<lio_ros::PointCloud2> clouds_lidar_effect_pub_;
+     lio_ros::Publisher<lio_ros::PointCloud2> clouds_lidar_reject_pub_;
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -100,6 +100,16 @@
+     : node_(std::move(node)),
+       lidar_pipeline_(*node_, shared_bufs, p_eskf_estimator, imu_process, ele_self_exit, ikd_map) {
+     LOG_INFO(Core, "LIONode is running!");
++    // Output-only integration parameters; estimator coordinates are unchanged.
++    node_->param("world_frame", world_frame_, std::string("world"));
++    node_->param("imu_frame", imu_frame_, std::string("IMU"));
++    node_->param("lidar_frame", lidar_frame_, std::string("lidar"));
++    node_->param("body_frame", body_frame_, std::string("body"));
++    std::string registered_cloud_topic;
++    node_->param("registered_cloud_topic", registered_cloud_topic, std::string(""));
++    if (!registered_cloud_topic.empty()) {
++        registered_cloud_pub_ = node_->advertise<lio_ros::PointCloud2>(registered_cloud_topic, 1);
++    }
+     /****** Topic Publish ******/
+     clouds_lidar_pub_ = node_->advertise<lio_ros::PointCloud2>(clouds_lidar_topic_name, 10);
+     clouds_lidar_effect_pub_ = node_->advertise<lio_ros::PointCloud2>(clouds_lidar_effect_topic_name, 10);
+@@ -162,8 +172,11 @@
+ 
+     if (result.processed) {
+         const auto& post_state = result.post_state;
+-        publish_imu_odometry(post_state);
+-        publish_body_odometry(post_state);
++        // Capture one scan-end source timestamp for this completed LiDAR update.
++        const double source_stamp = lidar_end_time;
++        publish_imu_odometry(post_state, source_stamp);
++        publish_body_odometry(post_state, source_stamp);
++        publish_registered_cloud(result.dedistorted_cloud, post_state, source_stamp);
+         if (trajectory_log_enable & log_save_enable) {
+             save_odometry(post_state, lidar_end_time);
+         }
+diff --git a/src/node/publish.cpp b/src/node/publish.cpp
+--- a/src/node/publish.cpp
++++ b/src/node/publish.cpp
+@@ -19,8 +19,8 @@
+     const double odom_stamp = stamp_sec >= 0.0 ? stamp_sec : lidar_end_time;
+     // odom.header.stamp = ros::Time::now();  // 使用 ROS 1 的时间戳
+     odom_imu.header.stamp = get_ros_time(odom_stamp);
+-    odom_imu.header.frame_id = "world";
+-    odom_imu.child_frame_id = "IMU";
++    odom_imu.header.frame_id = world_frame_;
++    odom_imu.child_frame_id = imu_frame_;
+ 
+     // 设置位置
+     odom_imu.pose.pose.position.x = state.p(0);
+@@ -51,19 +51,19 @@
+ 
+     this_pose_stamped.pose = odom_imu.pose.pose; // 使用已有的里程计姿态信息
+     this_pose_stamped.header.stamp = odom_imu.header.stamp;
+-    this_pose_stamped.header.frame_id = "world"; // 确保frame_id与您的应用相匹配
++    this_pose_stamped.header.frame_id = world_frame_; // 确保frame_id与您的应用相匹配
+ 
+     odom_path.poses.push_back(this_pose_stamped);
+     odom_path.header.stamp = odom_imu.header.stamp;
+-    odom_path.header.frame_id = "world"; // 同样确保frame_id正确
++    odom_path.header.frame_id = world_frame_; // 同样确保frame_id正确
+ 
+     odom_path_pub_.publish(odom_path);
+ 
+     // 发布tf变换
+     lio_ros::TransformStamped trans;
+-    trans.header.frame_id = "world";
++    trans.header.frame_id = world_frame_;
+     trans.header.stamp = odom_imu.header.stamp;
+-    trans.child_frame_id = "IMU";
++    trans.child_frame_id = imu_frame_;
+     trans.transform.translation.x = odom_imu.pose.pose.position.x;
+     trans.transform.translation.y = odom_imu.pose.pose.position.y;
+     trans.transform.translation.z = odom_imu.pose.pose.position.z;
+@@ -78,8 +78,8 @@
+     lio_ros::Odometry odom_body;
+     const double odom_stamp = stamp_sec >= 0.0 ? stamp_sec : lidar_end_time;
+     odom_body.header.stamp = get_ros_time(odom_stamp);
+-    odom_body.header.frame_id = "world";
+-    odom_body.child_frame_id = "IMU";
++    odom_body.header.frame_id = world_frame_;
++    odom_body.child_frame_id = body_frame_;
+ 
+     // 将位姿从雷达中心转换到小车中心
+     Eigen::Matrix4d imu_T_lidar = Eigen::Matrix4d::Identity();
+@@ -111,9 +111,9 @@
+ 
+     // 发布tf变换
+     lio_ros::TransformStamped trans;
+-    trans.header.frame_id = "world";
++    trans.header.frame_id = world_frame_;
+     trans.header.stamp = odom_body.header.stamp;
+-    trans.child_frame_id = "body";
++    trans.child_frame_id = body_frame_;
+     trans.transform.translation.x = odom_body.pose.pose.position.x;
+     trans.transform.translation.y = odom_body.pose.pose.position.y;
+     trans.transform.translation.z = odom_body.pose.pose.position.z;
+@@ -124,6 +124,29 @@
+     tf_broadcaster_->sendTransform(trans);
+ }
+ 
++// Additional integration cloud. Use the exact post-update IMU pose published
++// above, including elevator displacement, rather than reading estimator state
++// later or applying a receipt-time TF. The legacy cloud/map remain unchanged.
++void LIONode::publish_registered_cloud(const PointCloudXYZI::Ptr &cloud,
++                                      const State &state, double stamp_sec) {
++    if (!registered_cloud_pub_ || !cloud || cloud->empty()) return;
++    PointCloudXYZI registered_cloud(*cloud);
++    const Eigen::Matrix3d rotation = state.q.toRotationMatrix() * imu_R_lidar;
++    Eigen::Vector3d translation = state.p + state.q * imu_t_lidar;
++    if (state.in_elevator) translation.z() += state.z;
++    for (auto &point : registered_cloud.points) {
++        const Eigen::Vector3d world = rotation * Eigen::Vector3d(point.x, point.y, point.z) + translation;
++        point.x = world.x();
++        point.y = world.y();
++        point.z = world.z();
++    }
++    lio_ros::PointCloud2 cloud_msg;
++    pcl::toROSMsg(registered_cloud, cloud_msg);
++    cloud_msg.header.frame_id = world_frame_;
++    cloud_msg.header.stamp = get_ros_time(stamp_sec);
++    registered_cloud_pub_.publish(cloud_msg);
++}
++
+ void LIONode::publish_Dedistort_clouds_lidar(const PointCloudXYZI::Ptr &cloud) {
+     auto Dedistort_clouds_world = p_eskf_estimator -> transLidar2World(*cloud);
+     static int publish_frame_counter = 0;
+@@ -133,7 +156,7 @@
+     }
+     lio_ros::PointCloud2 cloud_msg;
+     pcl::toROSMsg(*Dedistort_clouds_world, cloud_msg);
+-    cloud_msg.header.frame_id = "world";
++    cloud_msg.header.frame_id = world_frame_;
+     // cloud_msg.header.stamp = ros::Time::now();
+     cloud_msg.header.stamp = get_ros_time(lidar_end_time);
+     clouds_lidar_pub_.publish(cloud_msg);
+@@ -143,7 +166,7 @@
+     if (!cloud || cloud->empty()) return;
+     lio_ros::PointCloud2 cloud_msg;
+     pcl::toROSMsg(*cloud, cloud_msg);
+-    cloud_msg.header.frame_id = "lidar";
++    cloud_msg.header.frame_id = lidar_frame_;
+     cloud_msg.header.stamp = get_ros_time(lidar_end_time);
+     clouds_lidar_effect_pub_.publish(cloud_msg);
+ }
+@@ -152,7 +175,7 @@
+     if (!cloud || cloud->empty()) return;
+     lio_ros::PointCloud2 cloud_msg;
+     pcl::toROSMsg(*cloud, cloud_msg);
+-    cloud_msg.header.frame_id = "lidar";
++    cloud_msg.header.frame_id = lidar_frame_;
+     cloud_msg.header.stamp = get_ros_time(lidar_end_time);
+     clouds_lidar_reject_pub_.publish(cloud_msg);
+ }
+@@ -162,10 +185,10 @@
+  */
+ void LIONode::publishStaticTransform() {
+     lio_ros::TransformStamped trans;
+-    trans.header.frame_id = "IMU";
++    trans.header.frame_id = imu_frame_;
+     // trans.header.stamp = ros::Time::now();
+     trans.header.stamp = get_ros_time(lidar_end_time);
+-    trans.child_frame_id = "lidar";
++    trans.child_frame_id = lidar_frame_;
+     Eigen::Vector3d t (imu_t_lidar);
+     Eigen::Quaterniond q (imu_R_lidar);
+     trans.transform.translation.x = t(0);
+@@ -199,7 +222,7 @@
+             *map_world += *effect_down_cloud_world;
+             lio_ros::PointCloud2 cloud_msg;
+             pcl::toROSMsg(*map_world, cloud_msg);
+-            cloud_msg.header.frame_id = "world";
++            cloud_msg.header.frame_id = world_frame_;
+             // cloud_msg.header.stamp = ros::Time::now();
+             cloud_msg.header.stamp = get_ros_time(lidar_end_time);
+             // 发布点云
+@@ -256,7 +279,7 @@
+         cloud_ikdtree->is_dense = true;
+         lio_ros::PointCloud2 cloud_msg;
+         pcl::toROSMsg(*cloud_ikdtree, cloud_msg);
+-        cloud_msg.header.frame_id = "world";
++        cloud_msg.header.frame_id = world_frame_;
+         // cloud_msg.header.stamp = ros::Time::now();
+         cloud_msg.header.stamp = get_ros_time(lidar_end_time);
+         // 发布点云

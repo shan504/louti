@@ -1,0 +1,27 @@
+# Derived from https://github.com/xiaofan4122/Elevator-LIO/blob/48687967aaf20d5fa5f66195dd4e4e9b85849bc1/yaml/sensors/livox.yaml
+# Upstream SHA256: e4c76c260a24043a849b06142f3d044a40446b548deeab6daa3eabea81205fcb
+# Upstream license: GPL-2.0-or-later; indoor Go2 configuration adaptations.
+# Body extrinsics are REQUIRED: prepare_elevator.py fills the inverse of the actual mount.
+lidar_type: 1
+offset:
+  imu_t_lidar:
+  - -0.011
+  - -0.02329
+  - 0.04412
+  imu_R_lidar:
+  - - 1.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 1.0
+    - 0.0
+  - - 0.0
+    - 0.0
+    - 1.0
+  lidar_t_body: null
+  lidar_R_body: null
+topic_sub:
+  lidar_topic_name: /louti/livox/lidar
+  imu_topic_name: /louti/livox/imu
+  wheel_topic_name: /louti/elevator/wheel_unused
+  elevator_flag_topic_name: /louti/elevator/set_elevator_flag

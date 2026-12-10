@@ -1,0 +1,44 @@
+# Incremental hardware overlay: reuse the existing Livox/SCAN/Humble image.
+ARG LOUTI_BASE_IMAGE=louti:humble
+FROM ${LOUTI_BASE_IMAGE}
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG DEBIAN_FRONTEND=noninteractive
+ARG BUILD_JOBS=2
+
+# OpenCV/TBB may already be present through cv_bridge/PCL. Only fetch missing
+# development dependencies; no rosdep, Qt/RViz/simulation package installation.
+RUN missing=(); \
+    for package in libyaml-cpp-dev libopencv-dev libtbb-dev; do \
+      [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)" == 'install ok installed' ]] \
+        || missing+=("$package"); \
+    done; \
+    if (( ${#missing[@]} )); then \
+      apt-get update && apt-get install -y --no-install-recommends "${missing[@]}" \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# Deliberately do not COPY local src/: unrelated Python/FAST-LIO changes must
+# not enter this image. The runtime mounts only its explicitly selected adapter.
+COPY scripts/fetch_elevator.py /opt/louti_elevator_build/scripts/fetch_elevator.py
+COPY docker/elevator.lock.json /opt/louti_elevator_build/docker/elevator.lock.json
+COPY patches/elevator-headless.patch patches/elevator-output.patch /opt/louti_elevator_build/patches/
+RUN python3 /opt/louti_elevator_build/scripts/fetch_elevator.py --dest /opt/louti_elevator
+
+WORKDIR /opt/louti_elevator
+RUN source /opt/ros/humble/setup.bash \
+    && source /opt/louti/install/setup.bash \
+    && CMAKE_BUILD_PARALLEL_LEVEL="${BUILD_JOBS}" colcon build \
+      --base-paths /opt/louti_elevator/src --packages-select lio \
+      --executor sequential --event-handlers console_direct+ \
+      --cmake-args -DLOUTI_HEADLESS=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+    && test -x /opt/louti_elevator/install/lio/lib/lio/lio \
+    && mkdir -p /opt/louti_elevator/src/lio/PCD /opt/louti_elevator/src/lio/temp
+
+COPY docker/elevator-entrypoint.sh /usr/local/bin/louti-elevator-entrypoint
+RUN chmod 0755 /usr/local/bin/louti-elevator-entrypoint
+LABEL io.louti.project="shan504/louti" io.louti.component="elevator-lio" \
+      io.louti.elevator-revision="48687967aaf20d5fa5f66195dd4e4e9b85849bc1"
+WORKDIR /runtime
+ENTRYPOINT ["/usr/local/bin/louti-elevator-entrypoint"]
+CMD ["bash"]

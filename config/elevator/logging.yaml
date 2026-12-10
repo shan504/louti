@@ -1,0 +1,60 @@
+# Derived from https://github.com/xiaofan4122/Elevator-LIO/blob/48687967aaf20d5fa5f66195dd4e4e9b85849bc1/yaml/logging/default.yaml
+# Upstream SHA256: dbc6d725529f1410756af71eb343ba65eabbf2de91212f901b88f3f40db4634b
+# Upstream license: GPL-2.0-or-later; indoor Go2 configuration adaptations.
+# Runtime mounts this independent session onto source-root/temp and source-root/PCD.
+log:
+  enabled: true
+  session_dir: temp
+  flush_interval_ms: 1000
+  console:
+    enabled: true
+    info: true
+    warn: true
+    error: true
+    debug: false
+    fsm: false
+    elevator: false
+    perf: false
+  file:
+    enabled: true
+    trajectory:
+      enabled: true
+      every_n: 1
+      file: state/post_state.csv
+    trajectory_prior:
+      enabled: false
+      every_n: 10
+      file: state/pre_state.csv
+    raw_imu:
+      enabled: false
+      every_n: 20
+      file: sensor/raw_imu.csv
+    adaptive_downsample:
+      enabled: false
+      every_n: 1
+      file: map/adaptive_downsample.csv
+    wheel_data:
+      enabled: false
+      every_n: 10
+      file: sensor/wheel_data.csv
+    wheel_residual:
+      enabled: false
+      every_n: 10
+      file: debug/wheel_residual.csv
+    elevator_debug:
+      enabled: false
+      every_n: 5
+      file: debug/elevator_debug.csv
+    elevator_zupt:
+      enabled: false
+      file: debug/elevator_zupt.txt
+    publish_time:
+      enabled: false
+      every_n: 20
+      file: perf/publish_time.csv
+    ikdtree_snapshot:
+      enabled: false
+      file_prefix: debug/ikdtree_cloud
+visualize:
+  CovMatrix_vis: false
+  EleState_vis: false

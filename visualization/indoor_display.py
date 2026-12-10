@@ -26,14 +26,20 @@ PREFIX = '/louti/visualization/'
 
 
 class IndoorDisplay(Node):
-    def __init__(self):
-        super().__init__('louti_diagnostic_display')
+    def __init__(self, *, node_name='louti_diagnostic_display', clouds=None,
+                 input_decode_hz=5., cloud_publish_sec=1., cloud_status=None):
+        if not 0 < input_decode_hz <= 10 or not .1 <= cloud_publish_sec <= 60:
+            raise ValueError('Display processing and publishing rates must be bounded')
+        super().__init__(node_name)
         config = self.declare_parameter('config_file', '/project-config/local/robot.yaml').value
         cfg = yaml.safe_load(Path(config).read_text())
         lio = yaml.safe_load(Path(cfg['fastlio_config_file']).read_text())['/**']['ros__parameters']['mapping']
         self.mount = load_mount(cfg['body_from_lidar_file'])
         self.il = imu_from_lidar(lio['extrinsic_T'], lio['extrinsic_R'])
-        self.clouds = RollingCloud(max_points=100000)
+        self.clouds = RollingCloud(max_points=100000) if clouds is None else clouds
+        self.input_decode_hz, self.cloud_publish_sec = input_decode_hz, cloud_publish_sec
+        self.cloud_status = ({'window_seconds': 3., 'max_points': 100000}
+                             if cloud_status is None else dict(cloud_status))
         self.pose, self.odom_rx, self.valid_rx, self.cloud_rx = None, 0., 0., 0.
         self.valid, self.reason = False, 'Waiting for localization health'
         self.cloud_stamp, self.session = None, None
@@ -64,7 +70,7 @@ class IndoorDisplay(Node):
             self.models[valid] = serialize_message(model)
         self.create_subscription(Odometry, '/louti/lio/odometry', self.odom, qos_profile_sensor_data)
         # Keep only the newest serialized cloud. Expensive decoding happens at
-        # most 5 Hz, not once for every incoming scan.
+        # only at the bounded processing rate, not once for every incoming scan.
         self.create_subscription(PointCloud2, '/louti/lio/cloud_registered', self.cloud,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
         self.create_subscription(Bool, '/louti/localization_valid', self.health, 10)
@@ -72,9 +78,11 @@ class IndoorDisplay(Node):
         self.create_subscription(String, '/louti/session_id', self.new_session,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_timer(.5, self.draw_model)
-        self.create_timer(.2, self.process_cloud)
-        self.create_timer(1., self.draw_cloud)
-        self.get_logger().info('Display only: cached fixed mesh + 2 Hz visual TF; 5 Hz scan input; 3 s / 100000 points at 1 Hz. No control outputs.')
+        self.create_timer(1. / input_decode_hz, self.process_cloud)
+        self.create_timer(cloud_publish_sec, self.draw_cloud)
+        self.get_logger().info(
+            f'Display only: cached fixed mesh + 2 Hz visual TF; input <= {input_decode_hz:g} Hz; '
+            f'cloud publication every {cloud_publish_sec:g} s; {self.cloud_status}. No control outputs.')
 
     def new_session(self, msg):
         if self.session is not None and msg.data != self.session:
@@ -162,12 +170,14 @@ class IndoorDisplay(Node):
         label.lifetime.sec = 2
         self.label_pub.publish(label)
         self.status_pub.publish(String(data=json.dumps({
-            'display_only': True, 'model': 'fixed standing; no joint telemetry',
+            'display_only': True, 'navigation_enabled': False,
+            'model': 'fixed standing; no joint telemetry',
             'pose': 'raw LIO with actual body<-LiDAR and IMU<-LiDAR transforms',
             'localization_valid': bool(valid), 'localization_status': self.reason,
             'raw_odom_fresh': bool(fresh), 'cloud_fresh': now - self.cloud_rx < .5,
-            'window_seconds': 3., 'max_points': 100000, 'points': self.clouds.count,
-            'input_decode_max_hz': 5., 'cloud_publish_hz': 1., 'model_tf_hz': 2.,
+            **self.cloud_status, 'points': self.clouds.count,
+            'input_decode_max_hz': self.input_decode_hz,
+            'cloud_publish_hz': 1. / self.cloud_publish_sec, 'model_tf_hz': 2.,
             'frame': WORLD, 'pose_smoothing': False})))
 
     def refresh_mesh(self, valid, now):

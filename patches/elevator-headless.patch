@@ -1,0 +1,96 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -32,7 +32,10 @@
+ list(REMOVE_ITEM PCL_LIBRARIES QHULL::QHULL)
+ find_package(yaml-cpp REQUIRED)
+ find_package(TBB REQUIRED)
+-find_package(Qt5 REQUIRED COMPONENTS Widgets)
++option(LOUTI_HEADLESS "Build only the ROS2 LIO core without RViz or simulation" OFF)
++if(NOT LOUTI_HEADLESS)
++    find_package(Qt5 REQUIRED COMPONENTS Widgets)
++endif()
+ 
+ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+     add_compile_options(-Wall -Wextra -Wpedantic)
+@@ -53,6 +56,9 @@
+     endif()
+ endif()
+ message(STATUS "Building lio for ROS ${LIO_ROS_VERSION}")
++if(LOUTI_HEADLESS AND LIO_ROS_VERSION EQUAL 1)
++    message(FATAL_ERROR "LOUTI_HEADLESS is the isolated ROS2 hardware build only")
++endif()
+ 
+ set(LIO_ROS2_MESSAGE_FILES
+     "msg/WheelInfo.msg"
+@@ -112,7 +118,9 @@
+     find_package(tf2_ros REQUIRED)
+     find_package(std_srvs REQUIRED)
+     find_package(pluginlib REQUIRED)
+-    find_package(rviz_common REQUIRED)
++    if(NOT LOUTI_HEADLESS)
++        find_package(rviz_common REQUIRED)
++    endif()
+     find_package(livox_ros_driver2 REQUIRED)
+ 
+     # pcl_ros locates PCL again and repopulates this legacy variable.
+@@ -187,6 +195,8 @@
+ set_target_properties(lio_node_bin PROPERTIES OUTPUT_NAME lio)
+ lio_configure_target(lio_node_bin)
+ 
++set(LIO_INSTALL_TARGETS lio_node_bin)
++if(NOT LOUTI_HEADLESS)
+ add_executable(sim_node
+     src/sim/run_sim_node.cpp
+     src/sim/ElevatorTrajectory.hpp
+@@ -219,6 +229,8 @@
+     add_dependencies(lio_rviz_plugins ${PROJECT_NAME}__rosidl_generator_cpp)
+     pluginlib_export_plugin_description_file(rviz_common plugin_description_ros2.xml)
+ endif()
++list(APPEND LIO_INSTALL_TARGETS sim_node lio_rviz_plugins)
++endif()
+ 
+ if(LIO_ROS_VERSION EQUAL 1)
+     install(DIRECTORY include/ DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
+@@ -235,14 +247,17 @@
+     install(DIRECTORY launch rviz yaml DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+ else()
+     install(DIRECTORY include/ DESTINATION include)
+-    install(TARGETS lio_node_bin sim_node lio_rviz_plugins
++    install(TARGETS ${LIO_INSTALL_TARGETS}
+         ARCHIVE DESTINATION lib
+         LIBRARY DESTINATION lib
+         RUNTIME DESTINATION lib/${PROJECT_NAME}
+     )
+-    install(DIRECTORY launch rviz yaml DESTINATION share/${PROJECT_NAME})
+-    install(FILES plugin_description_ros2.xml DESTINATION share/${PROJECT_NAME})
+-    install(FILES src/sim/config.jsonc DESTINATION share/${PROJECT_NAME}/sim)
++    install(DIRECTORY launch yaml DESTINATION share/${PROJECT_NAME})
++    if(NOT LOUTI_HEADLESS)
++        install(DIRECTORY rviz DESTINATION share/${PROJECT_NAME})
++        install(FILES plugin_description_ros2.xml DESTINATION share/${PROJECT_NAME})
++        install(FILES src/sim/config.jsonc DESTINATION share/${PROJECT_NAME}/sim)
++    endif()
+     ament_export_include_directories(include)
+     ament_export_dependencies(rosidl_default_runtime livox_ros_driver2)
+     ament_package()
+--- a/package.xml
++++ b/package.xml
+@@ -11,8 +11,6 @@
+   <depend>libopencv-dev</depend>
+   <depend>yaml-cpp</depend>
+   <depend>tbb</depend>
+-  <depend>nlohmann-json-dev</depend>
+-  <build_depend>qtbase5-dev</build_depend>
+ 
+   <buildtool_depend condition="$ROS_VERSION == 1">catkin</buildtool_depend>
+   <buildtool_depend condition="$ROS_VERSION == 2">ament_cmake</buildtool_depend>
+@@ -40,9 +38,6 @@
+   <exec_depend>tf2_ros</exec_depend>
+ 
+   <depend>std_srvs</depend>
+-  <depend condition="$ROS_VERSION == 1">rviz</depend>
+-  <depend condition="$ROS_VERSION == 2">rviz_common</depend>
+-  <exec_depend condition="$ROS_VERSION == 2">rviz2</exec_depend>
+   <exec_depend condition="$ROS_VERSION == 2">launch</exec_depend>
+   <exec_depend condition="$ROS_VERSION == 2">launch_ros</exec_depend>
+   <depend>pluginlib</depend>

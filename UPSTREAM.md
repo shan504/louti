@@ -23,11 +23,21 @@ These components are not relicensed by the root Apache-2.0 license. Local FAST-L
 patches are applied reproducibly by `scripts/fetch_dependencies.py`; source and
 patch content are available to anyone building the image. See docs/LIO_NOTES.md.
 
+Elevator-LIO is fetched from https://github.com/xiaofan4122/Elevator-LIO at
+`48687967aaf20d5fa5f66195dd4e4e9b85849bc1` using `docker/elevator.lock.json`.
+Its GPL-2.0-or-later license remains with the fetched source; independently
+licensed upstream components retain their own notices. The two published patches
+only add a headless build option, configurable output frames and a source-timed
+registered cloud consistent with the odometry. They do not change the estimator.
+Derived YAML templates carry source URLs, hashes and the upstream license.
+
 Farm deployment `shan504/liosam`, branch `noetic-mid360s-detail`, commit
-`3e983595610eb91096babf836774110aa48463ff`, was read only to verify hardware
-interfaces and configuration conventions. No farm source is mounted or imported
-at runtime. Farm workspace, dependencies, startup scripts and remote branches
-are outside the scope of this repository.
+`3e983595610eb91096babf836774110aa48463ff`, was read only. Minimal independent
+copies now live in `vendor/farm_noetic`, with per-file source/copy hashes and
+changes in `SOURCE_MANIFEST.json`. Elevator display reuses its measured-point
+retention algorithm. The optional Noetic comparison launcher reads installed
+workspaces/binaries and copies actual configuration; it never runs the farm's
+startup/navigation scripts or writes to the farm checkout, ROS master or maps.
 
 Project established 2026-12-08. No real calibration, robot address or surveyed
 route is committed; examples are explicitly marked and do not enable motion.

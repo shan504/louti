@@ -1,0 +1,3 @@
+# Patch context and vendored snapshots preserve upstream whitespace and hashes.
+patches/*.patch -whitespace
+vendor/farm_noetic/* -whitespace

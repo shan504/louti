@@ -1,4 +1,4 @@
-"""Convert gravity-aligned FAST-LIO IMU pose to actual Go2 body pose."""
+"""Convert gravity-aligned LIO IMU pose to actual Go2 body pose."""
 import copy
 import math
 import time
@@ -52,11 +52,18 @@ class BodyAdapter(Node):
     def fail(self, reason):
         if self.fault is None:
             self.fault = reason
+            self.valid_pub.publish(Bool(data=False))
             self.get_logger().error(reason + '; restart mapping and record a new route')
 
     def clock(self, msg):
         self.clock_rx = time.monotonic()
         self.clock_valid = msg.data
+        if not msg.data:
+            self.settling.healthy(self.get_clock().now().nanoseconds * 1e-9, self.clock_rx, False)
+            self.good = self.settling.good
+            self.valid_pub.publish(Bool(data=False))
+            if self.settling.fault:
+                self.fail(self.settling.fault)
 
     def odom(self, msg):
         if self.fault:
@@ -65,9 +72,9 @@ class BodyAdapter(Node):
         now = self.get_clock().now().nanoseconds * 1e-9
         receipt = time.monotonic()
         if msg.header.frame_id != 'louti_world' or msg.child_frame_id != 'louti_imu':
-            return self.fail('Unexpected FAST-LIO coordinate frames')
+            return self.fail('Unexpected LIO coordinate frames')
         if not 0 <= msg.header.stamp.nanosec < 1_000_000_000 or stamp <= 0:
-            return self.fail('Invalid FAST-LIO timestamp')
+            return self.fail('Invalid LIO timestamp')
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         try:
             wi = transform([p.x,p.y,p.z], [q.x,q.y,q.z,q.w])
@@ -77,8 +84,8 @@ class BodyAdapter(Node):
             accepted = self.settling.observe(stamp, now, receipt,
                 self.clock_valid and 0 <= receipt-self.clock_rx < .5)
             if self.settling.generation != previous_generation:
-                self.last_stamp = self.last_pose = None
                 self.good = 0
+                self.valid_pub.publish(Bool(data=False))
             if self.settling.fault:
                 return self.fail(self.settling.fault)
             if not accepted:
@@ -108,7 +115,9 @@ class BodyAdapter(Node):
         out.pose.pose.orientation.x, out.pose.pose.orientation.y, out.pose.pose.orientation.z, out.pose.pose.orientation.w = map(float, quat)
         # Planner uses linear twist as WORLD velocity. Compute in its pose frame;
         # the upstream LIO twist is expressed in the IMU frame.
-        if self.last_pose is not None:
+        if (self.last_pose is not None and 0 < stamp-self.last_stamp <= self.timeout and
+                0 <= receipt-self.last_rx <= self.timeout and
+                self.settling.generation == previous_generation):
             velocity = (wb[:3,3]-self.last_pose[:3,3])/(stamp-self.last_stamp)
             out.twist.twist.linear.x, out.twist.twist.linear.y, out.twist.twist.linear.z = map(float, velocity)
         self.body_pub.publish(out)
@@ -136,7 +145,6 @@ class BodyAdapter(Node):
         valid = self.settling.healthy(self.get_clock().now().nanoseconds * 1e-9, now,
             self.clock_valid and 0 <= now-self.clock_rx < .5)
         if self.settling.generation != generation:
-            self.last_stamp = self.last_pose = None
             self.good = 0
         if self.settling.fault:
             self.fail(self.settling.fault)

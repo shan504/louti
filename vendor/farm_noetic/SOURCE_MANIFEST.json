@@ -1,0 +1,152 @@
+{
+  "source_repository": "https://github.com/shan504/liosam",
+  "source_commit": "3e983595610eb91096babf836774110aa48463ff",
+  "copy_policy": "Source checkout was read only; only the listed copies were adapted. No old launcher/navigation shell is included.",
+  "files": [
+    {
+      "source_path": "noetic/native_odom.py",
+      "destination": "native_odom.py",
+      "source_sha256": "a08c49c6ca4a67e321cdb0f76b33bd7de4387d4bfc01fd3437584d4880d6b22d",
+      "changes": [
+        "DDS lifetime lease is explicitly supplied by the independent indoor launcher",
+        "Do not import farm navigation/operator status unless explicitly requested",
+        "Default source reader excludes farm navigation/operator state",
+        "Label the launcher-selected independent ROS1 master accurately"
+      ],
+      "copied_sha256": "4d4d9358237fad215f2ff3139d183532e700583fc0187079e8695cb9fb126100"
+    },
+    {
+      "source_path": "noetic/native_sensor_clock.py",
+      "destination": "native_sensor_clock.py",
+      "source_sha256": "693abb07dafd4e46bf19719059f5da6aa13f461e30690db34e92461a938c31c4",
+      "changes": [],
+      "copied_sha256": "693abb07dafd4e46bf19719059f5da6aa13f461e30690db34e92461a938c31c4"
+    },
+    {
+      "source_path": "noetic/native_cloud.py",
+      "destination": "native_cloud.py",
+      "source_sha256": "9b6d6587a26fd81f06742d41a0064cf186c345e7679438718f6fb1aa495c746e",
+      "changes": [
+        "Resolve obstacle helper locally instead of reaching into another project",
+        "Require explicitly imported mounting calibration; no farm/home default"
+      ],
+      "copied_sha256": "459ab8f1908b463a1122fab1a42ecfe218ead12db173208be90388204ec0982b"
+    },
+    {
+      "source_path": "noetic/native_mount.py",
+      "destination": "native_mount.py",
+      "source_sha256": "a1f0b7c714ef9fcf71f5bdab3988efde1f362fb4358c7ed168c7579d93bf515f",
+      "changes": [],
+      "copied_sha256": "a1f0b7c714ef9fcf71f5bdab3988efde1f362fb4358c7ed168c7579d93bf515f"
+    },
+    {
+      "source_path": "noetic/native_inspect_tf.py",
+      "destination": "native_inspect_tf.py",
+      "source_sha256": "bc3ee8a06b307a7742386c362f28dc6be2dee89307e1776c8585b62f848c1718",
+      "changes": [],
+      "copied_sha256": "bc3ee8a06b307a7742386c362f28dc6be2dee89307e1776c8585b62f848c1718"
+    },
+    {
+      "source_path": "noetic/mount_setup.py",
+      "destination": "mount_setup.py",
+      "source_sha256": "8f7f8d346bbf56c4f16c619072c75ebe099a05787c7047c048ec22014c9463be",
+      "changes": [
+        "Calibration CLI has no implicit shared output path"
+      ],
+      "copied_sha256": "fb04f7c17f601542295201608670af9de4f9fe4df004dc00f17345e5f36cac54"
+    },
+    {
+      "source_path": "noetic/status_input.py",
+      "destination": "status_input.py",
+      "source_sha256": "c7fe57debd9f9d6ddece33870c670bf884503e21f465425098d25e52366a7ac2",
+      "changes": [],
+      "copied_sha256": "c7fe57debd9f9d6ddece33870c670bf884503e21f465425098d25e52366a7ac2"
+    },
+    {
+      "source_path": "noetic/native_lio_seed.py",
+      "destination": "native_lio_seed.py",
+      "source_sha256": "862849b5b2215cb983cf5d9f8301e82ce1b5d49358531d82ed4cf1079896e049",
+      "changes": [
+        "Require explicitly imported mounting calibration; no farm/home default",
+        "Diagnostic directs calibration writes to an explicitly selected indoor file"
+      ],
+      "copied_sha256": "d47c0c49af1dc7abf85703b851d186e6aaa33f35f9627abe9a75a077c3037549"
+    },
+    {
+      "source_path": "noetic/lio_alignment.py",
+      "destination": "lio_alignment.py",
+      "source_sha256": "1cfecdb8a444d474400412bf5774df5242b18d40c08df679dae130bb0148f937",
+      "changes": [],
+      "copied_sha256": "1cfecdb8a444d474400412bf5774df5242b18d40c08df679dae130bb0148f937"
+    },
+    {
+      "source_path": "noetic/dense_map.py",
+      "destination": "dense_map.py",
+      "source_sha256": "c116e851481808e41c5795745adcf75f5193d098316a4618332fb949e5de360c",
+      "changes": [
+        "Reject farm all-height free-corridor policy for stairs",
+        "Archive must be explicitly selected under this checkout runtime/stairs; no farm output default",
+        "Validate isolation before creating archive files"
+      ],
+      "copied_sha256": "e1532dd4ae27f73672ee8e02d9ccc2dd12a9c08a0595c3018e959448929f9d73"
+    },
+    {
+      "source_path": "noetic/surveyed_corridor.py",
+      "destination": "surveyed_corridor.py",
+      "source_sha256": "7e228118154e4b3cd09f3e0bb237e17b46b5b38b42c8af6be7dc17352965650c",
+      "changes": [],
+      "copied_sha256": "7e228118154e4b3cd09f3e0bb237e17b46b5b38b42c8af6be7dc17352965650c"
+    },
+    {
+      "source_path": "noetic/corridor_recorder.py",
+      "destination": "corridor_recorder.py",
+      "source_sha256": "1fc83ba6ea7de325c2a815ab2c3bdd124427ba79339dec1d101c3be2dcebb771",
+      "changes": [],
+      "copied_sha256": "1fc83ba6ea7de325c2a815ab2c3bdd124427ba79339dec1d101c3be2dcebb771"
+    },
+    {
+      "source_path": "noetic/stationary_surfaces.py",
+      "destination": "stationary_surfaces.py",
+      "source_sha256": "37c1cf8148142763cdce9357840f50d2a8bcd36af151b00c7a4bcd94fdf07d3a",
+      "changes": [],
+      "copied_sha256": "37c1cf8148142763cdce9357840f50d2a8bcd36af151b00c7a4bcd94fdf07d3a"
+    },
+    {
+      "source_path": "noetic/check_returns.py",
+      "destination": "check_returns.py",
+      "source_sha256": "590d02cbb6012095f9da587c6867df40614169edae94e54fad6e08a9b72a2ce6",
+      "changes": [],
+      "copied_sha256": "590d02cbb6012095f9da587c6867df40614169edae94e54fad6e08a9b72a2ce6"
+    },
+    {
+      "source_path": "noetic/corridor_export.py",
+      "destination": "corridor_export.py",
+      "source_sha256": "1041c3c87837c19a0bbc095d1968b67efd4a4eb17c0f0443a00b640e0f141e58",
+      "changes": [
+        "Keep conditional compatibility imports inside the independent vendor directory"
+      ],
+      "copied_sha256": "a35befb71b03bdfc499754df343c5ee716757ecec0e0311ad8e366f409835df8"
+    },
+    {
+      "source_path": "navigation/obstacle_view.py",
+      "destination": "obstacle_view.py",
+      "source_sha256": "97a080c7349a758e68eaf4b3acb37183e07c73b4ce63f924ddedcbed3f49d96b",
+      "changes": [],
+      "copied_sha256": "97a080c7349a758e68eaf4b3acb37183e07c73b4ce63f924ddedcbed3f49d96b"
+    },
+    {
+      "source_path": "navigation/prepare_map.py",
+      "destination": "prepare_map.py",
+      "source_sha256": "4403de1de6cd367ee5eba8e674b1dfbfb705bb56f00effad87a45535e9bda484",
+      "changes": [],
+      "copied_sha256": "4403de1de6cd367ee5eba8e674b1dfbfb705bb56f00effad87a45535e9bda484"
+    },
+    {
+      "source_path": "noetic/go2_lio_nodes.launch",
+      "destination": "go2_lio_nodes.launch",
+      "source_sha256": "5b089bd4e4bc60d29d6b1d5ed883a29b569507b7de0f0cf3db43a7beb8a6aaf1",
+      "changes": [],
+      "copied_sha256": "5b089bd4e4bc60d29d6b1d5ed883a29b569507b7de0f0cf3db43a7beb8a6aaf1"
+    }
+  ]
+}

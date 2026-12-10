@@ -76,11 +76,13 @@ class LioBodyBoundaryTests(unittest.TestCase):
         self.adapter.good = 0
         self.adapter.settling = BodySettling()
         self.adapter.settling.ready = True  # Existing frame/geometry checks exercise live behavior.
+        self.adapter.settling.ever_ready = True
         self.adapter.clock_valid = True
         self.adapter.clock_rx = time.monotonic()
         self.adapter.body_pub = Publisher()
         self.adapter.sensor_pub = Publisher()
         self.adapter.cloud_pub = Publisher()
+        self.adapter.valid_pub = Publisher()
         self.errors = []
         self.adapter.get_logger = lambda: SimpleNamespace(error=self.errors.append, info=lambda _: None)
         self.adapter.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100_000_000_000))
@@ -116,11 +118,13 @@ class LioBodyBoundaryTests(unittest.TestCase):
         self.assertEqual(self.adapter.body_pub.messages, [])
         self.assertEqual(self.adapter.sensor_pub.messages, [])
 
-    def test_stale_pose_latches_fault_and_cannot_recover_silently(self):
+    def test_stale_pose_immediately_invalidates_without_destroying_session(self):
         message = Odometry()
         message.header.stamp.sec = 99
         self.adapter.odom(message)
-        self.assertIsNotNone(self.adapter.fault)
+        self.assertIsNone(self.adapter.fault)
+        self.assertFalse(self.adapter.settling.ready)
+        self.assertFalse(self.adapter.valid_pub.messages[-1].data)
         self.adapter.odom(Odometry())
         self.assertEqual(self.adapter.body_pub.messages, [])
 
@@ -154,7 +158,7 @@ class LioBodyBoundaryTests(unittest.TestCase):
         self.assertEqual(self.adapter.fault, 'LIO position discontinuity')
         self.assertEqual(self.adapter.body_pub.messages, [])
 
-    def test_startup_stale_gap_clears_pose_baseline_for_new_window(self):
+    def test_stale_gap_preserves_pose_evidence_and_detects_real_jump(self):
         self.adapter.settling = BodySettling()
         for ros, source, x in ((100., 99.8, 0.), (100.4, 99.9, 100.), (100.45, 100.35, 2.)):
             self.adapter.get_clock = lambda ros=ros: SimpleNamespace(
@@ -165,8 +169,9 @@ class LioBodyBoundaryTests(unittest.TestCase):
             message.pose.pose.position.x = x
             with patch('time.monotonic', return_value=ros):
                 self.adapter.odom(message)
-            self.assertIsNone(self.adapter.fault, self.errors)
-        self.assertEqual(self.adapter.good, 1)
+            if source < 100.:
+                self.assertIsNone(self.adapter.fault, self.errors)
+        self.assertEqual(self.adapter.fault, 'LIO position discontinuity')
         self.assertEqual(self.adapter.body_pub.messages, [])
 
     def test_fresh_startup_publishes_only_after_full_settling(self):

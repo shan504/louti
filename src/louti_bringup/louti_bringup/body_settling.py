@@ -17,25 +17,27 @@ class BodySettling:
         self.started = self.window_started = None
         self.last_stamp = self.last_receipt = None
         self._source_watermark = None
+        self._last_clock = None
         self.good = self.generation = self.received = self.dropped = 0
         self.ready = False
+        self.ever_ready = False
         self.fault = ''
-        self.reason = 'waiting for first FAST-LIO odometry'
+        self.reason = 'waiting for first LIO odometry'
         self.last_age = None
 
     def _fail(self, reason):
         self.fault = self.fault or reason
+        self.ready = False
         return False
 
     def _reset(self, reason):
         self.window_started = self.last_stamp = self.last_receipt = None
         self.good = 0
+        self.ready = False
         self.generation += 1
         self.reason = reason
 
     def _reject(self, reason):
-        if self.ready:
-            return self._fail(reason)
         self.dropped += 1
         self._reset(reason)
         return False
@@ -43,27 +45,39 @@ class BodySettling:
     def _deadline(self, now):
         if self.fault:
             return False
-        if not self.ready and self.started is not None and now - self.started >= self.startup_timeout:
+        if not self.ever_ready and self.started is not None and now - self.started >= self.startup_timeout:
             return self._fail(
-                f'FAST-LIO startup did not settle within {self.startup_timeout:g}s; '
+                f'LIO startup did not settle within {self.startup_timeout:g}s; '
                 f'received={self.received}, dropped={self.dropped}, '
                 f'last_age_sec={self.last_age}, last_reason={self.reason}')
         return True
 
+    def _check_clock(self, ros_now, mono_now):
+        if not all(math.isfinite(value) for value in (ros_now, mono_now)):
+            return self._fail('Invalid body receipt clock')
+        if self._last_clock is not None:
+            ros, mono = self._last_clock
+            if mono_now < mono or abs((ros_now-ros)-(mono_now-mono)) > .25:
+                return self._fail('Body ROS clock jumped relative to monotonic time')
+        self._last_clock = ros_now, mono_now
+        return not self.fault
+
     def observe(self, stamp, ros_now, mono_now, clock_ready):
         """True means this sample is fresh; ready separately gates publication."""
         if not all(math.isfinite(value) for value in (stamp, ros_now, mono_now)) or stamp <= 0:
-            return self._fail('Invalid FAST-LIO timestamp')
+            return self._fail('Invalid LIO timestamp')
+        if not self._check_clock(ros_now, mono_now):
+            return False
         if self.started is None:
             self.started = mono_now
         self.received += 1
         if not self._deadline(mono_now):
             return False
         if self._source_watermark is not None and stamp <= self._source_watermark:
-            return self._fail('FAST-LIO timestamp reset or out-of-order sample')
+            return self._fail('LIO timestamp reset or out-of-order sample')
         self.last_age = ros_now - stamp
         if not -self.max_future <= self.last_age <= self.max_age:
-            return self._reject('FAST-LIO odometry clock is stale or in the future')
+            return self._reject('LIO odometry clock is stale or in the future')
         if not clock_ready:
             return self._reject('Waiting for a fresh valid sensor clock')
         if self.last_receipt is not None:
@@ -71,9 +85,7 @@ class BodySettling:
             if elapsed < 0:
                 return self._fail('Body odometry monotonic receipt clock moved backwards')
             if elapsed > self.max_age or ros_now - self.last_stamp > self.max_age:
-                if self.ready:
-                    return self._fail('FAST-LIO odometry stream or source timed out')
-                self._reset('FAST-LIO startup odometry gap')
+                self._reset('LIO odometry gap; waiting for fresh consecutive samples')
         if self.window_started is None:
             self.window_started = mono_now
         self.last_stamp, self.last_receipt = stamp, mono_now
@@ -81,17 +93,19 @@ class BodySettling:
         self.good += 1
         if self.good >= self.min_samples and mono_now - self.window_started >= self.settle_seconds:
             self.ready = True
-        self.reason = 'ready' if self.ready else 'waiting for consecutive fresh FAST-LIO odometry'
+            self.ever_ready = True
+        self.reason = 'ready' if self.ready else 'waiting for consecutive fresh LIO odometry'
         return True
 
     def healthy(self, ros_now, mono_now, clock_ready):
-        if not self._deadline(mono_now) or self.last_receipt is None:
+        if (not self._check_clock(ros_now, mono_now) or
+                not self._deadline(mono_now) or self.last_receipt is None):
             return False
         if not clock_ready:
             return self._reject('Sensor clock is invalid or its heartbeat is stale')
         age = ros_now - self.last_stamp
         if not -self.max_future <= age <= self.max_age:
-            return self._reject('FAST-LIO odometry source became stale or future')
+            return self._reject('LIO odometry source became stale or future')
         if not 0 <= mono_now - self.last_receipt <= self.max_age:
-            return self._reject('FAST-LIO odometry stream timed out')
+            return self._reject('LIO odometry stream timed out')
         return self.ready

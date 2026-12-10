@@ -4,7 +4,8 @@
 /build/
 /install/
 /log/
-/vendor/
+/vendor/*
+!/vendor/farm_noetic/
 /.deps/
 __pycache__/
 *.py[cod]

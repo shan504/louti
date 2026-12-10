@@ -1,10 +1,29 @@
 # Go2 室内楼梯导航 · louti
 
-基于 SCAN-Planner 的独立室内工程，面向现有 Go2 EDU + Livox MID-360S。D435i 本阶段不参与主定位链路。**农场项目 `shan504/liosam` 只作接口参考，本仓库不修改、加载或挂载农场代码与工作空间。**
+基于 SCAN-Planner 的独立室内工程，面向现有 Go2 EDU + Livox MID-360S。D435i 本阶段不参与主定位链路。**农场项目 `shan504/liosam` 的源文件与配置只读；经过验证的核心复制进本仓库，复用机载已安装程序，所有室内配置、日志与地图独立保存。**
+
+## 当前入口：Elevator-LIO + SCAN-Planner
+
+按多楼层框架要求，主定位后端改为 [Elevator-LIO](https://github.com/xiaofan4122/Elevator-LIO)，固定版本 `48687967aaf20d5fa5f66195dd4e4e9b85849bc1`。它为 SCAN-Planner 提供定位支持，支持 ROS2 Humble。**楼梯使用标准完整三维 LIO，关闭电梯轿厢模式**，避免将上楼运动解释为轿厢运动。
+
+```bash
+bash scripts/elevator.sh build   # 首次仅增量编译新 lio 包，沿用已完成的驱动/SCAN
+bash scripts/elevator.sh start   # 默认不使能运动
+bash scripts/elevator.sh view    # 原 Go2 面板，8766 端口
+bash scripts/elevator.sh logs
+```
+
+实际硬件配置继续从 `config/local` 读取，安装标定自动求逆为 Elevator-LIO 的 LiDAR←机身变换；保留原始 IMU/雷达时间戳，原始 Livox IMU 不额外乘 9.8。沿用现有室内 Go2 控制与 SCAN 接口，稠密显示复用农场独立副本的累积方法：1.5 cm 体素、局部初始精细体素 7.5 mm、显示上限 45 万点，每 3.5 秒刷新；完整三维姿态和阶梯高度不压平。
+
+新镜像 `louti:elevator`，仍使用独立室内容器 `louti-indoor`。每次地图、处理后扫描帧、配置快照、轨迹和日志保存至 `runtime/elevator/run_*`。Python、标定和面板修改从仓库只读挂载，后续无需反复编译；仅修改 C++/依赖时才需重建该增量镜像。
+
+完整命令见 [室内楼梯测试](docs/STAIRS_MAPPING.md)。原 Go2 面板布局保留，固定坐标系 `louti_world`，点云 `/louti/visualization/dense_cloud`，模型 `/louti/visualization/go2_model`。旧面板中的农场导航按钮还未映射到本工程，不能把保留布局视为已完成按钮适配。通过静止建图与遥控楼梯验证后，当前会话的 `scripts/louti record/navigate/arm` 接口可用于后续 SCAN 适配测试；默认不自动导航，不自动切步态。
+
+农场 LIO-SAM 核心的独立复制入口 `scripts/stairs_mapping.sh` 保留为备用对照，来源见 [副本清单](vendor/farm_noetic/README.md)；不要与 Elevator-LIO 同时占用雷达。原 ROS2 FAST-LIO 入口也保留，下面旧安装章节主要描述该入口。**源码测试不等同于目标 Go2 上完成编译或爬楼实测。**
 
 此版本完成独立环境和代码集成；真实标定/IP 需从 Go2 只读导入。仓库测试通过不能代表已在你的机器人上验证爬楼。首次路线须由操作者实地确认并示教，底层爬楼运动能力仍由 Go2 当前运动模式提供；本工程不自动切步态或站起。
 
-## 组成
+## 保留的 FAST-LIO 入口组成
 
 | 部分 | 实现 |
 | --- | --- |

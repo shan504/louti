@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "repository": {
+    "url": "https://github.com/xiaofan4122/Elevator-LIO.git",
+    "commit": "48687967aaf20d5fa5f66195dd4e4e9b85849bc1",
+    "directory": "src/lio",
+    "license": "GPL-2.0-or-later"
+  },
+  "patches": [
+    {
+      "path": "patches/elevator-headless.patch",
+      "sha256": "cd16e2891858ff580c8092da15a9705a4df21ee98b0b5db8ff4a4c65ac709354"
+    },
+    {
+      "path": "patches/elevator-output.patch",
+      "sha256": "05772c435691093ade1f0248c6962d04c8696f97b51ac3f7ad2782002900047d"
+    }
+  ],
+  "patched_files": {
+    "CMakeLists.txt": "958d5f6c256046ba04bb9babf120ba9417e4f8ead7754126391bb69baea4586c",
+    "include/support/LIONode.h": "e4172d98804addbdd92df360bf586c917cd082a36fabf420f544a4cc627d9c42",
+    "package.xml": "0cfa67b89fd10bf5909076e8caccc21adbb0972e724bd7bffe7d6c798330a067",
+    "src/main.cpp": "595d193e76a9964368261f0960f138a448478fa781b81f3fdb8a748bf8a92d25",
+    "src/node/publish.cpp": "c6d9f0c7f6c8f9fc728a821504ad981dc5074361660d573084d3954f76ba90fb"
+  }
+}
