@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime
 import json
+import math
 import time
 
 
@@ -204,6 +205,13 @@ class PatrolConsole:
                      if self.fresh('gate', now) and isinstance(reply_age, (int, float)) and 0 <= reply_age <= 2.
                      else '未收到新鲜的匹配回执')
             line += f'｜速度链 跟随[{planned}] → 门控输入[{received}] → 接口发布[{sent}]；实测 {measured}；Sport {reply}'
+            tracking = replay.get('tracking')
+            if self.fresh('replay', now) and isinstance(tracking, dict):
+                heading = tracking.get('heading_error_rad')
+                target_distance = tracking.get('target_distance_xy_m')
+                if all(isinstance(v, (int, float)) and math.isfinite(v)
+                       for v in (heading, target_distance)):
+                    line += f'｜朝向误差 {math.degrees(heading):+.1f}°；目标水平距离 {target_distance:.2f}m'
             if mission.get('no_progress_timeout_sec', 30.) is None:
                 line += '｜无进展自动停止：关闭'
             if self.fresh('mission', now):

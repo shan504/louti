@@ -260,6 +260,30 @@ class SurveyFollower:
         fraction = (arc-self.arc[index])/self.lengths[index]
         return self.points[index]+fraction*(self.points[index+1]-self.points[index])
 
+    def nearby_prefix(self, position, progress):
+        """Consume only a contiguous, already-near short route prefix.
+
+        A short recorded backtrack can trap the nearest projection at its first
+        vertex while the 30 cm carrot lies only centimetres from the robot.
+        Treat that bounded pocket as reached instead of chasing it backwards.
+        Every intervening vertex must be inside the same convex 3-D ball and
+        height slab; stop at the FIRST exit, never search a later branch. Keep
+        the final 30 cm for the ordinary endpoint approach.
+        """
+        stop = min(progress+.60, self.total-.30)
+        if stop <= progress:
+            return progress
+        radius = min(.25, self.corridor)
+        arcs = np.unique(np.r_[progress,
+            self.arc[(self.arc > progress) & (self.arc < stop)], stop])
+        accepted = progress
+        for arc in arcs:
+            offset = self.point(arc)-position
+            if np.linalg.norm(offset) > radius or abs(offset[2]) > .08:
+                break
+            accepted = float(arc)
+        return accepted
+
     def result(self, ready, reason, command=(0., 0., 0.), completed=False):
         return FollowResult(tuple(float(v) for v in command), bool(ready), str(reason),
                             float(self.progress), self.total, bool(completed))
@@ -301,14 +325,25 @@ class SurveyFollower:
         if enabled:
             self.started = True
             self.progress = max(self.progress, proposed)
-        remaining = self.total-self.progress
-        completed = remaining <= .08 and np.linalg.norm(position-self.points[-1]) <= .08
         lookahead = min(self.total, self.progress+.30)
         target = self.point(lookahead)
+        recovered = 0.
+        # Only recover a degenerate carrot, not every corner or reverse leg.
+        # Preflight must not consume progress or hide a wrong initial heading.
+        if enabled and lookahead < self.total and np.linalg.norm(target[:2]-position[:2]) < .15:
+            accepted = self.nearby_prefix(position, self.progress)
+            recovered = accepted-self.progress
+            self.progress = accepted
+            lookahead = min(self.total, self.progress+.30)
+            target = self.point(lookahead)
+        remaining = self.total-self.progress
+        completed = remaining <= .08 and np.linalg.norm(position-self.points[-1]) <= .08
         direction = target[:2]-position[:2]
         error = angle(math.atan2(direction[1], direction[0])-yaw) if np.linalg.norm(direction) > .005 else 0.
         self.diagnostics = dict(position=position.tolist(), yaw_rad=float(yaw),
                                 target=target.tolist(), heading_error_rad=float(error),
+                                target_distance_xy_m=float(np.linalg.norm(direction)),
+                                target_arc_m=float(lookahead), nearby_prefix_accepted_m=float(recovered),
                                 route_distance_m=float(distance), max_speed_mps=self.max_speed,
                                 collision_check_enabled=self.collision_check_enabled,
                                 transient_clouds_filtered=self.transient_clouds_filtered)

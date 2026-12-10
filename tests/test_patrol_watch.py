@@ -113,6 +113,17 @@ class PatrolWatchTests(unittest.TestCase):
                                 'collision_check_enabled':True}, 14.)
         self.assertIn('点云碰撞停车：开启',state.heartbeat(14.1))
 
+    def test_replay_heading_and_near_target_are_visible_only_when_fresh(self):
+        state = watch.PatrolConsole()
+        state.update('mission', {'execution_mode':'replay', 'phase':'running'}, 10.)
+        state.update('replay', {'tracking':{'heading_error_rad':-3.10155,
+                                          'target_distance_xy_m':.04909}}, 10.)
+        self.assertIn('朝向误差 -177.7°；目标水平距离 0.05m', state.heartbeat(10.1))
+        self.assertNotIn('朝向误差', state.heartbeat(13.))
+        state.update('replay', {'tracking':{'heading_error_rad':float('nan'),
+                                          'target_distance_xy_m':.1}}, 14.)
+        self.assertNotIn('朝向误差', state.heartbeat(14.))
+
 
 if __name__ == '__main__':
     unittest.main()
