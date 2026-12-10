@@ -17,7 +17,7 @@ from uuid import uuid4
 import numpy as np
 import yaml
 
-from .configuration import robot_config, motion_profile
+from .configuration import robot_config, motion_profile, replay_collision_checks
 from .sensor_timing import sensor_timing, odometry_problem
 from .geometry import transform, matrix_quaternion
 from .patrol_map import PatrolMap
@@ -89,6 +89,8 @@ def main(args=None):
             self.map = PatrolMap(self.declare_parameter('map_dir', options.map_dir).value)
             self.config_file = self.declare_parameter('config_file', options.config).value
             self.execution_mode = options.execution_mode
+            self.collision_check_enabled = replay_collision_checks(
+                os.environ.get('LOUTI_REPLAY_COLLISION_MODE', 'checked'), self.execution_mode)
             self.cfg = motion_profile(robot_config(self.config_file), self.execution_mode)
             self.timing = sensor_timing(self.execution_mode)
             self.runtime = Path(self.declare_parameter('runtime_dir', options.runtime_dir).value)
@@ -509,6 +511,7 @@ def main(args=None):
                 route_file = directory/(str(uuid4())+'.yaml')
                 route_file.write_text(yaml.safe_dump({'schema': 1, 'frame': 'louti_world',
                     'session_id': self.session, 'map_id': self.map.map_id,
+                    'collision_check_enabled': self.collision_check_enabled,
                     'footprint_radius_m': self.map.footprint_radius_m,
                     'obstacle_inflation_m': (0. if self.execution_mode == 'replay'
                                              else self.map.obstacle_inflation_m),
@@ -767,6 +770,7 @@ def main(args=None):
                                               if self.pose is not None else None),
                          odom_receipt_age_sec=(now-self.pose_rx if self.pose is not None else None),
                          execution_mode=self.execution_mode,
+                         collision_check_enabled=self.collision_check_enabled,
                          cruise_speed_mps=self.cfg['max_vx'],
                          no_progress_timeout_sec=None if self.execution_mode == 'replay' else 30.,
                          progress_warning=(getattr(self, 'progress_warning', '')

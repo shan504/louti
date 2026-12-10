@@ -8,16 +8,31 @@ owned() {
   [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$1")" == shan504/louti ]] \
     || die "$1 does not belong to this indoor project."
 }
-[[ $# -ge 1 ]] || die 'Usage: replay.sh start MAP [--detach] | restart MAP [--detach] | run | pause | cancel | logs | status | stop'
+[[ $# -ge 1 ]] || die 'Usage: replay.sh start|restart MAP [--detach] [--supervised-no-collision] | run | pause | cancel | logs | status | stop'
 action="$1"; shift
 docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the indoor runtime/bin on PATH.'
 export LOUTI_EXECUTION_MODE=replay
 case "$action" in
   start|restart)
-    [[ $# -ge 1 && $# -le 2 ]] || die 'Use start/restart MAP_NAME [--detach].'
+    [[ $# -ge 1 && $# -le 3 ]] || die 'Use start/restart MAP_NAME [--detach] [--supervised-no-collision].'
     map_name="$1"
+    shift
     [[ "$map_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Invalid indoor map name.'
-    [[ $# -ne 2 || "$2" == --detach ]] || die 'Only --detach is supported.'
+    launch_args=("$map_name")
+    detached=false
+    # This mode is explicit for this invocation, never inherited accidentally.
+    export LOUTI_REPLAY_COLLISION_MODE=checked
+    for option in "$@"; do
+      case "$option" in
+        --detach)
+          [[ "$detached" == false ]] || die 'Duplicate --detach.'
+          detached=true; launch_args+=(--detach) ;;
+        --supervised-no-collision)
+          [[ "$LOUTI_REPLAY_COLLISION_MODE" == checked ]] || die 'Duplicate --supervised-no-collision.'
+          export LOUTI_REPLAY_COLLISION_MODE=supervised ;;
+        *) die "Unknown replay option: $option" ;;
+      esac
+    done
     map="$root/runtime/patrol/maps/$map_name"
     [[ ! -L "$root/runtime" && ! -L "$map" && -s "$map/map.npz" && -s "$map/metadata.json" ]] \
       || die 'Existing indoor map is missing; no running session was stopped.'
@@ -38,6 +53,9 @@ case "$action" in
       existing_mode="$(docker inspect -f '{{index .Config.Labels "io.louti.execution"}}' louti-patrol)"
       existing_map="$(docker inspect -f '{{index .Config.Labels "io.louti.map"}}' louti-patrol)"
       [[ "$existing_mode" == replay && "$existing_map" == "$map_name" && "$action" == start ]] || switch=true
+      existing_collision="$(docker inspect -f '{{index .Config.Labels "io.louti.collision"}}' louti-patrol)"
+      [[ -n "$existing_collision" && "$existing_collision" != '<no value>' ]] || existing_collision=checked
+      [[ "$existing_collision" == "$LOUTI_REPLAY_COLLISION_MODE" ]] || switch=true
     fi
     if docker inspect louti-indoor >/dev/null 2>&1; then
       owned louti-indoor
@@ -54,7 +72,7 @@ case "$action" in
     fi
     export LOUTI_RUNTIME_PROFILE=replay
     printf '%s\n' '[3/3] 正在启动连续复走；随后直接显示实时运行日志。'
-    bash "$root/scripts/patrol.sh" start "$@"
+    bash "$root/scripts/patrol.sh" start "${launch_args[@]}"
     ;;
   run|pause|cancel)
     [[ $# -eq 0 ]] || die "$action takes no arguments."

@@ -39,7 +39,7 @@ if args[0]=='inspect':
   row=containers[name]
   if template=='{{.State.Running}}': print(str(row.get('running',True)).lower())
   else:
-   for field in ('project','execution','map','backend','profile'):
+   for field in ('project','execution','map','backend','profile','collision'):
     if 'io.louti.'+field in template:
      print(row.get(field,'')); break
 elif args[0]=='run':
@@ -55,6 +55,7 @@ import json,os,sys
 with open(os.environ['CALL_LOG'],'a') as stream:
  stream.write(json.dumps({'tool':'patrol','args':sys.argv[1:],
   'execution':os.environ.get('LOUTI_EXECUTION_MODE'),
+  'collision':os.environ.get('LOUTI_REPLAY_COLLISION_MODE'),
   'profile':os.environ.get('LOUTI_RUNTIME_PROFILE')})+'\\n')
 if sys.argv[1:] == ['shutdown'] and os.environ.get('SHUTDOWN_FAIL') == '1':
  sys.exit(17)
@@ -162,6 +163,39 @@ PY
         self.assertEqual([row['args'] for row in calls if row['tool'] == 'patrol'],
                          [['shutdown'], ['start', 'saved_map']])
         self.assert_no_motion(calls)
+
+    def test_supervised_mode_is_explicit_and_switches_a_checked_session(self):
+        originals = self.create_map()
+        containers = {'louti-patrol':self.owned(execution='replay', map='saved_map', collision='checked'),
+                      'louti-indoor':self.owned(backend='elevator', profile='replay')}
+        result, calls = self.command('start', 'saved_map', '--supervised-no-collision', '--detach', containers=containers)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = [row for row in calls if row['tool'] == 'patrol']
+        self.assertEqual([row['args'] for row in actions], [['shutdown'], ['start','saved_map','--detach']])
+        self.assertEqual(actions[-1]['collision'], 'supervised')
+        self.assert_no_motion(calls)
+        self.assert_preserved(originals)
+        containers['louti-patrol']['collision'] = 'supervised'
+        result, calls = self.command('start', 'saved_map', '--supervised-no-collision', containers=containers)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row['args'] for row in calls if row['tool']=='patrol'], [['start','saved_map']])
+        # Omitting the explicit flag restores the checked mode, even with an
+        # ambient environment variable left over from a previous shell.
+        result, calls = self.command('start', 'saved_map', containers=containers,
+                                     LOUTI_REPLAY_COLLISION_MODE='supervised')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = [row for row in calls if row['tool']=='patrol']
+        self.assertEqual(actions[-1]['collision'], 'checked')
+        self.assertEqual(actions[0]['args'], ['shutdown'])
+        self.assert_no_motion(calls)
+
+    def test_invalid_supervised_options_do_not_stop_current_session(self):
+        self.create_map()
+        for flags in [('--supervised',), ('--detach','--detach'),
+                      ('--supervised-no-collision','--supervised-no-collision')]:
+            result, calls = self.command('restart','saved_map',*flags)
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(any(row['tool']=='patrol' for row in calls))
 
     def test_run_only_publishes_start_to_owned_running_replay(self):
         valid = {'louti-patrol': self.owned(execution='replay', map='saved_map', running=True)}

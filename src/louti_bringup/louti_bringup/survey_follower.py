@@ -181,7 +181,8 @@ class ObstacleCloud:
 class SurveyFollower:
     """No intermediate arrivals/dwell; advance only within a local 3-D arc window."""
     def __init__(self, points, *, max_speed=.2, max_yaw=.35, body_height=.4,
-                 physical_radius=.22, obstacle_margin=.02, corridor=.2):
+                 physical_radius=.22, obstacle_margin=.02, corridor=.2,
+                 collision_check_enabled=True):
         points = np.asarray(points, dtype=float)
         if points.ndim != 2 or points.shape[1] != 3 or not 2 <= len(points) <= 20000 or not np.isfinite(points).all():
             raise ValueError('回放需要有限的三维实测轨迹')
@@ -191,6 +192,7 @@ class SurveyFollower:
         if len(points) < 2 or np.any(lengths > .60):
             raise ValueError('实测轨迹存在超过 0.60 米的中断，不能自动跨越')
         if (not all(math.isfinite(v) for v in (max_speed, max_yaw, body_height, physical_radius, obstacle_margin, corridor))
+                or type(collision_check_enabled) is not bool
                 or not 0 < max_speed <= .5 or not 0 < max_yaw <= .8
                 or not .15 <= body_height <= .7 or not .15 <= physical_radius <= .4
                 or not 0 <= obstacle_margin <= .1 or not .05 <= corridor <= .4):
@@ -200,6 +202,7 @@ class SurveyFollower:
         self.total = float(self.arc[-1])
         self.max_speed, self.max_yaw, self.body_height = max_speed, max_yaw, body_height
         self.radius, self.corridor = physical_radius+obstacle_margin, corridor
+        self.collision_check_enabled = collision_check_enabled
         self.progress, self.speed, self.last_time = 0., 0., None
         self.started, self.fault = False, None
         self.diagnostics = {}
@@ -307,6 +310,7 @@ class SurveyFollower:
         self.diagnostics = dict(position=position.tolist(), yaw_rad=float(yaw),
                                 target=target.tolist(), heading_error_rad=float(error),
                                 route_distance_m=float(distance), max_speed_mps=self.max_speed,
+                                collision_check_enabled=self.collision_check_enabled,
                                 transient_clouds_filtered=self.transient_clouds_filtered)
         if not completed and abs(error) > 2.8:
             return self.fail('实测路线需要接近 180 度原地掉头，请先调整起始朝向或路线', enabled)
@@ -316,37 +320,38 @@ class SurveyFollower:
             wanted_speed = 0.
         self.speed = min(wanted_speed, self.speed+.3*dt)
         yaw_rate = float(np.clip(error, -self.max_yaw, self.max_yaw)) if not completed else 0.
-        # Check the upcoming recorded route AND the actual commanded short
-        # motion. The two offset cylinders match SCAN's 0.18 m body offsets.
-        horizon = min(self.total, self.progress+max(.45, self.speed*.5+self.speed**2/(2*.3)+.1))
-        route_arcs = np.linspace(self.progress, horizon, max(2, int(math.ceil((horizon-self.progress)/.04))+1))
-        probes = [position.copy()]
-        for arc in route_arcs:
-            p = self.point(arc)
-            tangent = self.point(min(self.total, arc+.03))-self.point(max(0., arc-.03))
-            heading = tangent[:2]/np.linalg.norm(tangent[:2]) if np.linalg.norm(tangent[:2]) > .001 else np.array([math.cos(yaw), math.sin(yaw)])
-            for offset in (-.18, 0., .18):
-                probes.append(p+np.r_[offset*heading, 0.])
-        for duration in np.linspace(0., .8, 9):
-            if abs(yaw_rate) > .001:
-                displacement = self.speed/yaw_rate*np.array([math.sin(yaw+yaw_rate*duration)-math.sin(yaw),
-                                                             math.cos(yaw)-math.cos(yaw+yaw_rate*duration)])
-            else:
-                displacement = self.speed*duration*np.array([math.cos(yaw), math.sin(yaw)])
-            predicted = position+np.r_[displacement, 0.]
-            predicted[2] = self.point(min(self.total, self.progress+self.speed*duration))[2]
-            tangent = np.array([math.cos(yaw+yaw_rate*duration), math.sin(yaw+yaw_rate*duration)])
-            for offset in (-.18, 0., .18):
-                probes.append(predicted+np.r_[offset*tangent, 0.])
-        ground_start, ground_end = max(0., self.progress-.15), min(self.total, horizon+.45)
-        ground_arcs = np.unique(np.r_[np.linspace(ground_start, ground_end,
-            max(2, int(math.ceil((ground_end-ground_start)/.04))+1)),
-            self.arc[(self.arc >= ground_start) & (self.arc <= ground_end)]])
-        ground_path = np.asarray([self.point(arc) for arc in ground_arcs])
-        clear = obstacles.clear(probes, self.radius, self.body_height, ground_path)
-        obstacle_result = self.obstacle_result(now, position, yaw, obstacles, clear, enabled)
-        if obstacle_result is not None:
-            return obstacle_result
+        if self.collision_check_enabled:
+            # Check the upcoming recorded route AND the actual commanded short
+            # motion. The two offset cylinders match SCAN's 0.18 m body offsets.
+            horizon = min(self.total, self.progress+max(.45, self.speed*.5+self.speed**2/(2*.3)+.1))
+            route_arcs = np.linspace(self.progress, horizon, max(2, int(math.ceil((horizon-self.progress)/.04))+1))
+            probes = [position.copy()]
+            for arc in route_arcs:
+                p = self.point(arc)
+                tangent = self.point(min(self.total, arc+.03))-self.point(max(0., arc-.03))
+                heading = tangent[:2]/np.linalg.norm(tangent[:2]) if np.linalg.norm(tangent[:2]) > .001 else np.array([math.cos(yaw), math.sin(yaw)])
+                for offset in (-.18, 0., .18):
+                    probes.append(p+np.r_[offset*heading, 0.])
+            for duration in np.linspace(0., .8, 9):
+                if abs(yaw_rate) > .001:
+                    displacement = self.speed/yaw_rate*np.array([math.sin(yaw+yaw_rate*duration)-math.sin(yaw),
+                                                                 math.cos(yaw)-math.cos(yaw+yaw_rate*duration)])
+                else:
+                    displacement = self.speed*duration*np.array([math.cos(yaw), math.sin(yaw)])
+                predicted = position+np.r_[displacement, 0.]
+                predicted[2] = self.point(min(self.total, self.progress+self.speed*duration))[2]
+                tangent = np.array([math.cos(yaw+yaw_rate*duration), math.sin(yaw+yaw_rate*duration)])
+                for offset in (-.18, 0., .18):
+                    probes.append(predicted+np.r_[offset*tangent, 0.])
+            ground_start, ground_end = max(0., self.progress-.15), min(self.total, horizon+.45)
+            ground_arcs = np.unique(np.r_[np.linspace(ground_start, ground_end,
+                max(2, int(math.ceil((ground_end-ground_start)/.04))+1)),
+                self.arc[(self.arc >= ground_start) & (self.arc <= ground_end)]])
+            ground_path = np.asarray([self.point(arc) for arc in ground_arcs])
+            clear = obstacles.clear(probes, self.radius, self.body_height, ground_path)
+            obstacle_result = self.obstacle_result(now, position, yaw, obstacles, clear, enabled)
+            if obstacle_result is not None:
+                return obstacle_result
         if not enabled:
             self.speed = 0.
             return self.result(True, '实测轨迹回放已就绪，等待明确启用运动')

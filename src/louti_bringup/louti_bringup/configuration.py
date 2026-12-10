@@ -4,6 +4,15 @@ from pathlib import Path
 import yaml
 
 
+def replay_collision_checks(mode='checked', execution_mode='replay'):
+    """Explicit operator-selected replay policy; not a localization override."""
+    if execution_mode not in ('mapping', 'patrol', 'replay'):
+        raise ValueError('Unknown execution mode')
+    if mode not in ('checked', 'supervised') or (mode == 'supervised' and execution_mode != 'replay'):
+        raise ValueError('Supervised collision mode is replay-only and must be explicit')
+    return mode == 'checked'
+
+
 def motion_profile(config, profile):
     """Apply the indoor replay speed to both follower and actuator gate."""
     if profile not in ('mapping', 'patrol', 'replay'):

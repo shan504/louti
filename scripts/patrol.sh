@@ -6,9 +6,12 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 container=louti-patrol
 image=louti:patrol
 execution_mode="${LOUTI_EXECUTION_MODE:-patrol}"
+collision_mode="${LOUTI_REPLAY_COLLISION_MODE:-checked}"
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Use a short map name with letters, digits, _ or -.'; }
 [[ "$execution_mode" == patrol || "$execution_mode" == replay ]] || die 'Invalid indoor execution mode.'
+[[ "$collision_mode" == checked || "$collision_mode" == supervised ]] || die 'Invalid replay collision mode.'
+[[ "$execution_mode" == replay || "$collision_mode" == checked ]] || die 'Supervised collision mode is replay-only.'
 owned() {
   [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$1")" == shan504/louti ]] \
     || die "$1 is not owned by the indoor project."
@@ -126,6 +129,9 @@ case "$action" in
         running_mode="$(docker inspect -f '{{index .Config.Labels "io.louti.execution"}}' "$container")"
         [[ -n "$running_mode" && "$running_mode" != '<no value>' ]] || running_mode=patrol
         [[ "$running_mode" == "$execution_mode" ]] || die 'Another execution mode is running; use scripts/replay.sh start to switch safely.'
+        running_collision="$(docker inspect -f '{{index .Config.Labels "io.louti.collision"}}' "$container")"
+        [[ -n "$running_collision" && "$running_collision" != '<no value>' ]] || running_collision=checked
+        [[ "$running_collision" == "$collision_mode" ]] || die 'Collision mode differs; use scripts/replay.sh restart with the requested mode.'
         printf '%s\n' '巡检已在运行，保留当前定位和全部点位。'
         flock -u 8
         exec 8>&-
@@ -169,11 +175,13 @@ PY
     docker run -d --name "$container" --label io.louti.project=shan504/louti \
       --label io.louti.component=patrol --label "io.louti.map=$1" \
       --label "io.louti.execution=$execution_mode" \
+      --label "io.louti.collision=$collision_mode" \
       --init --network host --ipc host --cap-drop=ALL --security-opt=no-new-privileges \
       --user "$(id -u):$(id -g)" --stop-signal SIGINT \
       --log-opt max-size=20m --log-opt max-file=3 \
       -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
       -e "LOUTI_EXECUTION_MODE=$execution_mode" \
+      -e "LOUTI_REPLAY_COLLISION_MODE=$collision_mode" \
       -e HOME=/runtime/patrol/home -e ROS_HOME=/runtime/patrol/ros -e ROS_LOG_DIR=/runtime/patrol/logs \
       "${args[@]}" \
       --mount "type=bind,src=$root,dst=/project-code,readonly" \
@@ -184,6 +192,9 @@ PY
       --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
       bash /project-code/scripts/patrol_run.sh
     if [[ "$execution_mode" == replay ]]; then
+      if [[ "$collision_mode" == supervised ]]; then
+        printf '%s\n' '人工监护复走：点云碰撞自动停车已关闭（含机身及前方扫掠检查）；操作者负责避障和停车。'
+      fi
       printf '%s\n' '保存轨迹复走已准备，运动保持禁用。无需选楼层或添加目标。' \
         '机器狗放回建图起点并保持原朝向，静止等待自动定位。' \
         '面板：ws://192.168.1.230:8766；导入 visualization/foxglove_replay.json，点击开始复走。' \

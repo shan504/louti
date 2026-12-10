@@ -103,6 +103,16 @@ class PatrolWatchTests(unittest.TestCase):
         state.update('gate', {'api_sent_command':[.3, 0., 0.], 'api_sent_age_sec':-.1}, 11.)
         self.assertIn('接口发布[过期/未下发]', state.heartbeat(11.))
 
+    def test_collision_policy_is_visible_and_not_claimed_when_status_is_stale(self):
+        state = watch.PatrolConsole()
+        state.update('mission', {'execution_mode':'replay', 'phase':'running',
+                                'collision_check_enabled':False}, 10.)
+        self.assertIn('点云碰撞停车：关闭（人工监护）',state.heartbeat(10.1))
+        self.assertNotIn('点云碰撞停车：关闭',state.heartbeat(13.))
+        state.update('mission', {'execution_mode':'replay', 'phase':'idle',
+                                'collision_check_enabled':True}, 14.)
+        self.assertIn('点云碰撞停车：开启',state.heartbeat(14.1))
+
 
 if __name__ == '__main__':
     unittest.main()

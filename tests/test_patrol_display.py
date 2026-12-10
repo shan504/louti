@@ -244,6 +244,16 @@ class OperatorSummaryTests(unittest.TestCase):
         self.assertNotIn('点位置', queue)
         self.assertNotIn('楼层', feedback)
 
+    def test_supervised_replay_policy_visible_without_new_layout(self):
+        self.ui = display.OperatorSummary(self.selection, replay=True)
+        self.ready()
+        self.ui.update('mission', {'phase':'idle', 'can_start':True,
+                                  'collision_check_enabled':False}, 10.)
+        state, _, _ = self.ui.texts(10.1)
+        self.assertIn('点云碰撞停车：关闭（人工监护）',state)
+        self.assertIn('运动门控：未启用',state)
+        self.assertNotIn('点云碰撞停车：关闭',self.ui.texts(12.)[0])
+
     def test_replay_node_skips_clock_server_live_cloud_and_floor_preparation(self):
         tree = ast.parse((ROOT/'visualization/patrol_display.py').read_text())
         cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == 'PatrolDisplay')

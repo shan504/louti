@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -21,6 +22,46 @@ def clear_cloud(origin=(0., 0., .4)):
 
 
 class SurveyFollowerTests(unittest.TestCase):
+    def test_supervised_mode_skips_body_and_route_collision_without_auto_enabling(self):
+        route = np.column_stack((np.linspace(0., 3., 31), np.zeros(31), np.full(31, .4)))
+        cloud = ObstacleCloud([[.1, 0., .4]], route[0])
+        cloud.clear = Mock(side_effect=AssertionError('Supervised mode must not run collision checks'))
+        core = SurveyFollower(route, max_speed=.3, collision_check_enabled=False)
+        result = core.tick(1., route[0], 0., cloud, enabled=False)
+        self.assertTrue(result.ready)
+        self.assertEqual(result.command, (0., 0., 0.))
+        for i in range(1, 41):
+            result = core.tick(1.+i*.05, route[0], 0., cloud, enabled=True)
+        self.assertTrue(result.ready)
+        self.assertAlmostEqual(result.command[0], .3)
+        self.assertFalse(core.diagnostics['collision_check_enabled'])
+        cloud.clear.assert_not_called()
+        result = core.tick(3.05, route[0], 0., cloud, enabled=False)
+        self.assertEqual(result.command, (0., 0., 0.))
+
+    def test_supervised_mode_retains_localization_corridor_clock_and_end_stop(self):
+        route = np.array([[0., 0., .4], [.2, 0., .4], [.4, 0., .4]])
+        for failure in ('unhealthy', 'corridor', 'clock'):
+            core = SurveyFollower(route, collision_check_enabled=False)
+            self.assertTrue(core.tick(1., route[0], 0., clear_cloud(), enabled=True).ready)
+            t = 1.4 if failure == 'clock' else 1.05
+            pose = [0., 1., .4] if failure == 'corridor' else route[0]
+            result = core.tick(t, pose, 0., clear_cloud(), enabled=True, healthy=failure != 'unhealthy')
+            self.assertFalse(result.ready, failure)
+            self.assertEqual(result.command, (0., 0., 0.))
+            self.assertIsNotNone(core.fault)
+        core = SurveyFollower(route, collision_check_enabled=False)
+        for i in range(9):
+            result = core.tick(1.+i*.05, [i*.05, 0., .4], 0., clear_cloud(), enabled=True)
+        self.assertTrue(result.completed)
+        self.assertEqual(result.command, (0., 0., 0.))
+
+    def test_collision_mode_requires_boolean(self):
+        route = [[0., 0., .4], [.3, 0., .4]]
+        for value in (0, 1, 'false', None):
+            with self.assertRaises(ValueError):
+                SurveyFollower(route, collision_check_enabled=value)
+
     def test_replay_thirty_cm_per_second_reaches_gate_and_deviation_is_allowed(self):
         cfg = motion_profile({'max_vx':.2, 'corridor_radius_m':.2}, 'replay')
         route = np.column_stack((np.linspace(0., 3., 31), np.zeros(31), np.full(31, .4)))

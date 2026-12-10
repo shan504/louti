@@ -7,13 +7,14 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 from pathlib import Path
 import time
 
 import numpy as np
 import yaml
 
-from .configuration import robot_config, patrol_collision_radius, motion_profile
+from .configuration import robot_config, patrol_collision_radius, motion_profile, replay_collision_checks
 from .sensor_timing import sensor_timing, odometry_problem
 from .patrol_localization import cloud_header
 from .survey_follower import ObstacleCloud, SurveyFollower
@@ -55,9 +56,13 @@ def main(args=None):
     timing = sensor_timing('replay')
     radius = patrol_collision_radius(route)
     physical_radius = float(route.get('footprint_radius_m', .22))
+    collision_check_enabled = replay_collision_checks(os.environ.get('LOUTI_REPLAY_COLLISION_MODE', 'checked'))
+    if route.get('collision_check_enabled', True) is not collision_check_enabled:
+        raise ValueError('Execution route collision mode differs from this operator-selected session')
     core = SurveyFollower(route['body_waypoints'], max_speed=cfg['max_vx'], max_yaw=cfg['max_yaw'],
         body_height=cfg['body_height_m'], physical_radius=physical_radius,
-        obstacle_margin=radius-physical_radius, corridor=cfg['corridor_radius_m'])
+        obstacle_margin=radius-physical_radius, corridor=cfg['corridor_radius_m'],
+        collision_check_enabled=collision_check_enabled)
 
     import rclpy
     from rclpy.node import Node
@@ -94,12 +99,13 @@ def main(args=None):
             self.create_subscription(PointCloud2, '/louti/lio/cloud_world', self.on_cloud,
                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
             self.create_timer(.05, self.tick)
-            self.get_logger().info('REPLAY_NOISE_V1: <=8 connected points at 6cm; '
-                'zero during confirmation, fresh clear scan releases, repeat obstacle stops')
             self.get_logger().info(f'复走巡航上限 {core.max_speed:.2f} m/s；转弯和终点按需减速')
-            self.get_logger().info(
-                f'复走碰撞范围：机身半径 {physical_radius:.2f} m，额外余量 {core.radius-physical_radius:.2f} m；'
-                '地面边界点需周围实测平面支持才过滤')
+            if collision_check_enabled:
+                self.get_logger().info(
+                    f'复走碰撞范围：机身半径 {physical_radius:.2f} m，额外余量 {core.radius-physical_radius:.2f} m；'
+                    '地面边界点需周围实测平面支持才过滤；小点簇先零速确认')
+            else:
+                self.get_logger().warning('人工监护复走：点云碰撞停车已关闭；不判定路线无障碍。暂停、遥控接管及定位失效停车保留。')
 
         def ros_now(self):
             return self.get_clock().now().nanoseconds*1e-9
@@ -186,6 +192,7 @@ def main(args=None):
                              'total_m': result.total_m, 'completed': result.completed,
                              'source_cloud_age_sec': ros_now-self.processed_stamp if self.processed_stamp else None,
                              'obstacle_margin_m': core.radius-physical_radius,
+                             'collision_check_enabled': collision_check_enabled,
                              'source_odom_age_sec': ros_now-self.pose_stamp if self.pose_stamp else None,
                              'odom_timeout_sec': timing.odom, 'cloud_timeout_sec': timing.cloud,
                              'command': list(result.command), 'tracking': core.diagnostics}

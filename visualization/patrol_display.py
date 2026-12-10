@@ -108,6 +108,11 @@ class OperatorSummary:
         gate_fresh = self.fresh('armed', now)
         armed = '状态未收到或已超时' if not gate_fresh else ('已启用' if self.streams.get('armed') else '未启用')
         state.append('运动门控：' + armed)
+        if self.replay and mission_fresh:
+            if mission.get('collision_check_enabled') is False:
+                state.append('**点云碰撞停车：关闭（人工监护）**')
+            elif mission.get('collision_check_enabled') is True:
+                state.append('点云碰撞停车：开启')
         if not mission_fresh:
             state.append('下一步：等待任务状态；不能确认点位和运动状态。')
         else:

@@ -39,6 +39,8 @@ if args[0]=='inspect' and '-f' in args:
  elif 'io.louti.project' in template: print(os.environ.get('OWNER','shan504/louti'))
  elif template=='{{.State.Running}}': print(os.environ.get('RUNNING','true'))
  elif 'io.louti.map' in template: print(os.environ.get('MAP_NAME','saved_map'))
+ elif 'io.louti.execution' in template: print(os.environ.get('RUNNING_MODE','patrol'))
+ elif 'io.louti.collision' in template: print(os.environ.get('RUNNING_COLLISION','checked'))
 elif args[0]=='exec' and '/project-code/scripts/patrol_watch.py' in args:
  lock_path=os.environ['WATCH_START_LOCK']
  if os.path.exists(lock_path):
@@ -112,6 +114,22 @@ elif args[0]=='logs':
         self.assert_readonly_calls(calls)
         self.assertFalse(any(call[0] in ('exec', 'logs') for call in calls))
         self.assertFalse((self.root/'watch-observed').exists())
+
+    def test_collision_mode_mismatch_cannot_silently_attach(self):
+        files = self.existing_map()
+        result, calls = self.run_command('start', 'saved_map', LOUTI_EXECUTION_MODE='replay',
+            LOUTI_REPLAY_COLLISION_MODE='supervised', RUNNING_MODE='replay')
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('Collision mode differs',result.stderr)
+        self.assert_readonly_calls(calls)
+        self.assert_preserved(files)
+
+    def test_supervised_mode_cannot_be_applied_to_normal_patrol(self):
+        self.existing_map()
+        result, calls = self.run_command('start','saved_map',LOUTI_REPLAY_COLLISION_MODE='supervised')
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('replay-only',result.stderr)
+        self.assertEqual(calls, [])
 
     def test_running_other_map_is_preserved_and_never_attached_or_replaced(self):
         files = self.existing_map()

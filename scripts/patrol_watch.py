@@ -206,6 +206,11 @@ class PatrolConsole:
             line += f'｜速度链 跟随[{planned}] → 门控输入[{received}] → 接口发布[{sent}]；实测 {measured}；Sport {reply}'
             if mission.get('no_progress_timeout_sec', 30.) is None:
                 line += '｜无进展自动停止：关闭'
+            if self.fresh('mission', now):
+                if mission.get('collision_check_enabled') is False:
+                    line += '｜点云碰撞停车：关闭（人工监护）'
+                elif mission.get('collision_check_enabled') is True:
+                    line += '｜点云碰撞停车：开启'
             if mission.get('progress_warning') and self.fresh('mission', now):
                 line += '｜'+clean(mission['progress_warning'])
         return line
