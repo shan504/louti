@@ -5,7 +5,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/louti_bringup"))
-from louti_bringup.safety import Limits, SafetyGate, fresh_header
+from louti_bringup.safety import (Limits, SafetyGate, fresh_header,
+    gate_heartbeat_problem, GATE_STATUS_PERIOD, GATE_HEARTBEAT_TIMEOUT)
 
 
 def ready(gate, now=10.0, command=(0.20, 0.0, 0.0)):
@@ -15,6 +16,52 @@ def ready(gate, now=10.0, command=(0.20, 0.0, 0.0)):
 
 
 class SafetyTests(unittest.TestCase):
+    def test_one_missed_status_and_scheduler_jitter_do_not_revoke_observed_arm(self):
+        # Original 5 Hz observation: skip 10.2, receive the next at 10.4.
+        # Previously the mission faulted at 10.301 although commands continued.
+        for now in (10.1, 10.21, 10.301, 10.399, 10.45):
+            self.assertEqual(gate_heartbeat_problem(True, 10., now), '')
+        self.assertIn('心跳过期', gate_heartbeat_problem(True, 10., 10.51))
+        self.assertIn('心跳过期', gate_heartbeat_problem(True, -math.inf, 10.))
+        self.assertIn('心跳过期', gate_heartbeat_problem(True, 10.1, 10.))
+        self.assertGreaterEqual(GATE_HEARTBEAT_TIMEOUT/GATE_STATUS_PERIOD, 5.)
+        self.assertEqual(Limits().command_timeout, .25)
+
+    def test_explicit_disarm_is_immediate_and_first_cause_is_reported(self):
+        status = dict(armed=False, reason='operator disarmed', blocking='invalid route',
+                      last_stop={'reason':'stale command'})
+        reason = gate_heartbeat_problem(False, 10.01, 10.02, status, 10.01)
+        self.assertIn('stale command', reason)
+        self.assertNotIn('invalid route', reason)
+        self.assertNotIn('stale command', gate_heartbeat_problem(False, 11., 11., status, 10.))
+
+    def test_first_stop_survives_cleanup_and_rearm_starts_a_new_event(self):
+        gate = SafetyGate(); ready(gate); gate.arm(10.)
+        gate.update_command(10.01, .2, 0., -.02)
+        for name in gate.SENSOR_NAMES:
+            gate.update_sensor(name, 10.3)
+        self.assertEqual(gate.step(10.3).kind, 'stop')
+        first = gate.last_stop
+        self.assertEqual(first['reason'], 'stale command')
+        self.assertEqual(first['command'][2], (.2, 0., -.02))
+        gate.update_sensor('route', 10.31, False)
+        gate.disarm('operator disarmed')
+        self.assertIs(gate.last_stop, first)
+        self.assertEqual(gate.stop_sequence, 1)
+        self.assertTrue(first['samples']['route'][1])
+        gate.step(10.32); gate.step(10.33)
+        ready(gate, 10.34)
+        self.assertTrue(gate.arm(10.34)[0])
+        self.assertIsNone(gate.last_stop)
+        gate.update_sensor('route', 10.35, False)
+        self.assertEqual(gate.last_stop['reason'], 'invalid route')
+        self.assertEqual(gate.stop_sequence, 2)
+
+    def test_dry_disarm_does_not_invent_a_motion_stop_event(self):
+        gate = SafetyGate(); gate.disarm('operator disarmed')
+        self.assertIsNone(gate.last_stop)
+        self.assertEqual(gate.stop_sequence, 0)
+
     def test_dry_start_and_shutdown_never_emit_stop(self):
         gate = SafetyGate()
         self.assertIsNone(gate.step(10.0))

@@ -137,6 +137,10 @@ class PatrolConsole:
         mission_text = absent or f"{mission.get('phase_label', PHASES.get(phase, phase or '未知'))}｜已完成 {completed}/{total} 点｜{clean(mission.get('reason', ''))}"
         gate = self.data('gate')
         gate_reason = self.availability('gate', now) or clean(gate.get('blocking') or gate.get('reason', ''))
+        stop = gate.get('last_stop')
+        if (self.fresh('gate', now) and gate.get('armed') is False
+                and isinstance(stop, dict) and stop.get('reason')):
+            gate_reason = '首次停车原因：'+clean(stop['reason'])+'；当前阻塞：'+gate_reason
         map_data = self.data('map_status')
         detail = self.reason('map_status', now)
         if self.fresh('map_status', now) and map_data.get('seed_floor'):

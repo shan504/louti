@@ -11,6 +11,16 @@ spec.loader.exec_module(watch)
 
 
 class PatrolWatchTests(unittest.TestCase):
+    def test_cleanup_route_invalid_does_not_hide_first_gate_stop_cause(self):
+        state = watch.PatrolConsole()
+        state.update('armed', False, 10.)
+        state.update('gate', {'armed':False, 'blocking':'invalid route',
+            'reason':'operator disarmed', 'last_stop':{'reason':'stale command'}}, 10.)
+        line = state.rows(10.1)['gate']
+        self.assertIn('首次停车原因：stale command', line)
+        self.assertIn('当前阻塞：invalid route', line)
+        self.assertNotIn('首次停车原因', state.rows(13.)['gate'])
+
     def test_missing_and_expired_true_are_unknown_and_never_report_valid(self):
         state = watch.PatrolConsole()
         self.assertIn('未收到数据', state.rows(0.)['map'])

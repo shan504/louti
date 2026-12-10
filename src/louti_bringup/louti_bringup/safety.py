@@ -3,6 +3,26 @@
 from dataclasses import dataclass
 import math
 
+GATE_STATUS_PERIOD = .10
+GATE_HEARTBEAT_TIMEOUT = .50
+
+
+def gate_heartbeat_problem(armed, received, now, status=None, status_received=-math.inf):
+    """Mission-side observation only; the gate's command watchdog is separate."""
+    age = now-received
+    if not math.isfinite(age) or not 0 <= age <= GATE_HEARTBEAT_TIMEOUT:
+        age_text = f'{age:.3f}s' if math.isfinite(age) else '尚未收到'
+        return f'运动门控心跳过期：接收间隔 {age_text}，门限 {GATE_HEARTBEAT_TIMEOUT:.3f}s'
+    if not armed:
+        detail = ''
+        if isinstance(status, dict) and 0 <= now-status_received <= GATE_HEARTBEAT_TIMEOUT:
+            stop = status.get('last_stop')
+            if status.get('armed') is False:
+                detail = str(stop.get('reason', '')) if isinstance(stop, dict) else ''
+                detail = detail or str(status.get('reason', ''))
+        return '运动门控已明确停用'+('：'+detail if detail else '；等待门控停车原因')
+    return ''
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -58,6 +78,8 @@ class SafetyGate:
         self.last_step = None
         self.last_output = (0.0, 0.0, 0.0)
         self.pending_stops = 0
+        self.stop_sequence = 0
+        self.last_stop = None
 
     @staticmethod
     def _valid_time(now):
@@ -124,11 +146,17 @@ class SafetyGate:
         self.last_step = now
         self.last_output = (0.0, 0.0, 0.0)
         self.reason = "armed: waiting for a new command"
+        self.last_stop = None
         return True, self.reason
 
     def disarm(self, reason="operator disarmed"):
         if self.armed:
             self.pending_stops = 3
+            self.stop_sequence += 1
+            # Preserve the FIRST armed -> disarmed cause. Subsequent mission
+            # cleanup/invalid-route/operator-disarm must not erase it.
+            self.last_stop = dict(sequence=self.stop_sequence, reason=str(reason),
+                                  command=self.command, samples=dict(self.samples))
         self.armed = False
         self.command = None
         self.last_output = (0.0, 0.0, 0.0)

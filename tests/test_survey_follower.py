@@ -22,6 +22,35 @@ def clear_cloud(origin=(0., 0., .4)):
 
 
 class SurveyFollowerTests(unittest.TestCase):
+    def test_small_positive_and_negative_heading_errors_both_allow_cruise(self):
+        route = np.column_stack((np.linspace(0., 3., 31), np.zeros(31), np.full(31, .4)))
+        cloud = clear_cloud()
+        core = SurveyFollower(route, max_speed=.3, collision_check_enabled=False)
+        gate = SafetyGate(Limits(max_vx=.3))
+        for name in gate.SENSOR_NAMES:
+            gate.update_sensor(name, 10., True)
+        gate.update_command(10., 0., 0., 0.)
+        self.assertTrue(gate.arm(10.)[0])
+        # Ramp up, then sweep through small errors in both directions without
+        # resetting the follower or gate, including +/-1.1, 2.1 and 3.1 degrees.
+        degrees = [0.]*100 + [i/10 for i in range(-150, 151)]
+        for i, value in enumerate(degrees, 1):
+            now = 10.+i*.05
+            result = core.tick(now, route[0], math.radians(value), cloud, enabled=True)
+            for name in gate.SENSOR_NAMES:
+                gate.update_sensor(name, now, True)
+            gate.update_command(now, *result.command)
+            actuation = gate.step(now)
+            with self.subTest(degrees=value, tick=i):
+                self.assertTrue(result.ready)
+                self.assertTrue(gate.armed)
+                self.assertEqual(actuation.kind, 'move')
+                if i > 100:
+                    self.assertGreater(result.command[0], .27)
+                    self.assertGreater(actuation.vx, .27)
+                    if value:
+                        self.assertLess(result.command[2]*value, 0.)
+
     def test_supervised_mode_skips_body_and_route_collision_without_auto_enabling(self):
         route = np.column_stack((np.linspace(0., 3., 31), np.zeros(31), np.full(31, .4)))
         cloud = ObstacleCloud([[.1, 0., .4]], route[0])

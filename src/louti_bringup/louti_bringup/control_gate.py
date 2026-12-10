@@ -20,7 +20,7 @@ from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
 from unitree_api.msg import Request, Response
 
-from .safety import Limits, SafetyGate, fresh_header
+from .safety import Limits, SafetyGate, fresh_header, GATE_STATUS_PERIOD
 from .sport_ownership import SportOwnership, request_fingerprint
 from .motion_feedback import MotionFeedback
 
@@ -85,6 +85,8 @@ class ControlGate(Node):
         self.source_monotonic_stamp = {}
         self.last_graph_check = -math.inf
         self.last_status = -math.inf
+        self.reported_stop_sequence = 0
+        self.last_stop_status = None
         self.graph_conflict = "graph discovery pending"
         self.request_id = 0
         self.create_timer(0.02, self.on_timer)
@@ -228,12 +230,28 @@ class ControlGate(Node):
         # publication so a fresh request cannot acquire a negative age.
         now = time.monotonic()
         self.last_status = now
+        if self.gate.last_stop is None:
+            self.last_stop_status = None
+        elif self.gate.stop_sequence != self.reported_stop_sequence:
+            event = self.gate.last_stop
+            def age(stamp):
+                return now-stamp if math.isfinite(stamp) else None
+            self.last_stop_status = dict(sequence=event['sequence'], reason=event['reason'],
+                command_input=[v if math.isfinite(v) else None for v in event['command'][2]]
+                              if event['command'] else None,
+                command_age_sec=age(event['command'][0]) if event['command'] else None,
+                sensor_age_sec={k: age(v[0]) for k, v in event['samples'].items()},
+                sensor_valid={k: v[1] for k, v in event['samples'].items()})
+            self.reported_stop_sequence = self.gate.stop_sequence
+            self.get_logger().warning('GATE_STOP '+json.dumps(self.last_stop_status, ensure_ascii=False))
         block = self.gate.blocking_reason(now, self.graph_conflict)
         self.armed_pub.publish(Bool(data=self.gate.armed))
         self.status_pub.publish(String(data=json.dumps({
             "armed": self.gate.armed, "reason": self.gate.reason,
             "ready_to_arm": not self.gate.armed and not block and not self.gate.pending_stops,
             "blocking": block, "pending_stops": self.gate.pending_stops,
+            "last_stop": self.last_stop_status,
+            "status_period_sec": GATE_STATUS_PERIOD,
             "sport_ownership": self.sport_ownership.status(),
             "command_input": list(self.gate.command[2]) if self.gate.command else None,
             "command_input_age_sec": now-self.gate.command[0] if self.gate.command else None,
@@ -250,7 +268,8 @@ class ControlGate(Node):
             self.graph_conflict = self.check_graph()
             self.last_graph_check = now
         self.publish_actuation(self.gate.step(now, self.graph_conflict))
-        if now - self.last_status >= 0.20:
+        if (now - self.last_status >= GATE_STATUS_PERIOD
+                or self.gate.stop_sequence != self.reported_stop_sequence):
             self.publish_status(now)
 
     def stop_owned_motion(self):

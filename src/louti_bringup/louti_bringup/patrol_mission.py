@@ -23,6 +23,7 @@ from .geometry import transform, matrix_quaternion
 from .patrol_map import PatrolMap
 from .patrol_mission_core import ACTIVE, CommandFeedback, Goal, Mission, angle, path_distance
 from .taught_route import load_replay_route
+from .safety import gate_heartbeat_problem
 
 
 def prepare_saved_replay(replay, start_map, corridor):
@@ -670,7 +671,7 @@ def main(args=None):
                         else:
                             self.arm_accepted_at = now
                     if self.mission.phase == 'ready' and self.arm_accepted_at is not None:
-                        if self.armed and now-self.armed_rx <= .3:
+                        if not gate_heartbeat_problem(self.armed, self.armed_rx, now):
                             self.mission.activate()
                             self.forward_after = now
                             self.last_progress_pose, self.last_progress_at = self.pose.copy(), now
@@ -680,7 +681,16 @@ def main(args=None):
                 command, enabled, disarm = (0., 0., 0.), False, False
                 previous_phase, previous_index = self.mission.phase, self.mission.index
                 if self.mission.phase in ('running', 'aligning'):
-                    armed = self.armed and now-self.armed_rx <= .3
+                    gate_problem = gate_heartbeat_problem(self.armed, self.armed_rx, now,
+                                                          self.gate_status, self.gate_status_rx)
+                    armed = not gate_problem
+                    if gate_problem and healthy and scan_ready:
+                        self.get_logger().warning('MISSION_GATE_STOP '+json.dumps({
+                            'reason': gate_problem, 'armed': self.armed,
+                            'armed_receipt_age_sec': now-self.armed_rx,
+                            'gate_status_receipt_age_sec': now-self.gate_status_rx,
+                            'gate_status': self.gate_status}, ensure_ascii=False))
+                        self.fail(gate_problem)
                     scan_command = self.scan_command if self.scan_rx > self.forward_after else (0., 0., 0.)
                     yaw = math.atan2(self.pose[1, 0], self.pose[0, 0])
                     command, enabled, disarm = self.mission.tick(now, self.pose[:3, 3], yaw, scan_command,
