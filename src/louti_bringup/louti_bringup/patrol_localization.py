@@ -109,7 +109,12 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
     audit_stale = tracker.matrix is not None and not 0 <= now-tracker.accepted_at <= 1.8
     if not valid and audit_stale:
         waiting.append('map_registration')
-        detail = 'Saved-map localization audit or live sensor data is stale'
+        # Audit expiry is a symptom. Preserve the latest actual rejection or
+        # confirmation progress instead of hiding it behind a generic timeout.
+        if last_match is not None and not last_match.accepted:
+            detail = last_match.reason
+        elif detail in ('ready', 'ready; alignment frozen for mission'):
+            detail = 'Saved-map localization audit or live sensor data is stale'
     if valid:
         phase, reason = 'ready', operator_reason(detail)
     elif receipt.error is not None:
@@ -127,8 +132,6 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
                       '等待自动使用该地图记录的起点位置和朝向初始化，无需点击初始位姿。')
     elif 'lidar_cloud' in waiting:
         phase, reason = 'waiting_cloud', '已接受初始位姿，等待新鲜雷达点云进行地图匹配。'
-    elif audit_stale:
-        phase, reason = 'registration_rejected', operator_reason(detail)
     elif tracker.matrix is None and last_match is None and not registration_running:
         phase, reason = 'matching', '已接受初始位姿，等待下一帧雷达启动地图匹配。'
     elif ((last_match is not None and not last_match.accepted)
@@ -138,6 +141,8 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
             reason += ' 正在重试匹配。'
     elif len(tracker.confirmations):
         phase, reason = 'confirming', operator_reason(detail)
+    elif audit_stale:
+        phase, reason = 'registration_rejected', operator_reason(detail)
     elif registration_running:
         phase, reason = 'matching', '已接受初始位姿，正在匹配当前扫描和保存地图。'
     else:
@@ -159,6 +164,9 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         'seed_error_detail': receipt.error,
         'seed_received_age_sec': max(0., now-receipt.received_at) if receipt.received_at is not None else None,
         'confirmations': len(tracker.confirmations), 'waiting_for': waiting,
+        'registration_audit_stale': audit_stale,
+        'last_match_accepted': bool(last_match.accepted) if last_match else None,
+        'last_match_reason_detail': last_match.reason if last_match else None,
         'initial_pose_mode': initial_pose_mode, 'initial_pose_source': initial_pose_source,
     }
 

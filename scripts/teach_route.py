@@ -76,23 +76,33 @@ def main():
     localizer = subprocess.Popen([sys.executable, '-m', 'louti_bringup.patrol_localization',
         '--map', opts.map, '--initial-pose-mode', 'saved-start', '--runtime-profile', 'replay'])
     last_print, started, journal_stamp = -math.inf, time.monotonic(), None
-    last_recovered = 0
+    audit_exit_reported = False
+    last_audit_warning = None
     saved = False
     print('仅遥控录制，不发送自主运动指令。保持原地图起点和朝向，等待“录制已开始”再推摇杆。', flush=True)
     print('到终点先用遥控停稳，再输入 q 回车保存；Ctrl+C 结束并保留采集记录，不生成可复走轨迹。', flush=True)
-    print(f'实时采集记录：{journal.path}（每帧写入，未确认数据不作为执行路线）。', flush=True)
+    print('起点地图对齐后固定坐标锚点；沿途地图复核只报告，不再因 4 秒等待退出。实时里程计断流、跳变仍会中止。', flush=True)
+    print(f'实时采集记录：{journal.path}（每帧写入，包含原始位姿和地图复核结果）。', flush=True)
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.02)
             now = time.monotonic()
             ros_now = node.get_clock().now().nanoseconds*1e-9
             if localizer.poll() is not None:
-                raise ValueError(f'地图定位进程退出：{localizer.returncode}')
+                if capture.anchor is None:
+                    raise ValueError(f'起点尚未确认，地图定位进程退出：{localizer.returncode}')
+                if not audit_exit_reported:
+                    print(f'地图复核进程退出（{localizer.returncode}）；已确认起点锚点保留，继续记录实时 LIO。', flush=True)
+                    journal.write(kind='audit_exit', returncode=localizer.returncode)
+                    audit_exit_reported = True
+                state['status_rx'] = -math.inf
             if state['body'] is not None and journal_stamp != state['body_stamp']:
                 journal.write(kind='raw', source_stamp=state['body_stamp'], session_id=state['session'],
                     world_body=state['body'].tolist(), live_valid=state['live'],
                     map_valid=bool(state['status'].get('valid')), reason=state['status'].get('reason'),
-                    map_from_world=state['alignment'].tolist() if state['alignment'] is not None else None)
+                    map_from_world=state['alignment'].tolist() if state['alignment'] is not None else None,
+                    map_status=state['status'], map_status_age_sec=now-state['status_rx']
+                    if math.isfinite(state['status_rx']) else None)
                 journal_stamp = state['body_stamp']
             before = len(recorder.positions)
             label = capture.step(state, now, ros_now)
@@ -100,11 +110,10 @@ def main():
                 print('录制已开始：现在用遥控器走新路线，沿途自动连续采样，无需点位。', flush=True)
             if not recorder.positions and now-started > 90.:
                 raise ValueError('等待初始化超过 90 秒：'+label)
-            if capture.recovered_frames != last_recovered:
-                count = capture.recovered_frames-last_recovered
-                journal.write(kind='reconfirmed', accepted_buffered_frames=count)
-                print(f'地图确认已恢复，已校验并接回暂存的 {count} 帧，继续录制。', flush=True)
-                last_recovered = capture.recovered_frames
+            if capture.anchor is not None and capture.map_warning != last_audit_warning:
+                journal.write(kind='map_audit', warning=capture.map_warning or None,
+                              map_status=state['status'])
+                last_audit_warning = capture.map_warning
             if now-last_print >= 1.:
                 print(time.strftime('[%H:%M:%S] ')+label, flush=True)
                 last_print = now
@@ -113,18 +122,16 @@ def main():
                 if command == '':
                     raise ValueError('输入终端已断开，取消录制')
                 if command.strip().lower() == 'q':
-                    if capture.pending_since is not None:
-                        print('暂存段仍在等待地图确认，请遥控停稳，确认恢复后再输入 q 保存。', flush=True)
-                        continue
                     replay = capture.save(destination)
                     saved = True
                     journal.write(kind='saved', destination=destination.name, length_m=replay.length_m)
                     print(f'新轨迹已保存：{destination.name}｜执行长度 {replay.length_m:.2f} 米｜合并短折返 {replay.small_backtracks_removed} 处。原地图未修改。', flush=True)
+                    print(f'沿途地图未确认 {capture.audit["map_unconfirmed_samples"]} 帧；路线按起点锚定的真实 LIO 保存，不代表全程地图匹配通过。自主复走仍需在线定位检查。', flush=True)
                     return
         raise RuntimeError('ROS 上下文已关闭，结束录制并保留采集记录')
     except BaseException as exc:
         journal.write(kind='interrupted', reason=str(exc), accepted_frames=len(recorder.positions),
-                      buffered_frames=len(capture.pending))
+                      map_unconfirmed_frames=capture.audit['map_unconfirmed_samples'] if capture.audit else 0)
         raise
     finally:
         try:

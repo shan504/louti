@@ -234,6 +234,33 @@ class PatrolLocalizationTests(unittest.TestCase):
             self.assertNotIn('定位已就绪', status['reason'])
             self.assertIn('map_registration', status['waiting_for'])
 
+    def test_expired_audit_keeps_actual_match_rejection_visible(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a'); tracker.set_seed(np.eye(4))
+        tracker.matrix, tracker.accepted_at = np.eye(4), 1.
+        failed = Match(False, np.eye(4), 'Insufficient scan/map overlap')
+        tracker.accept(failed, 3., [1.,12.,1.4])
+        status = operator_feedback(tracker, receipt, 3.5, valid=False,
+            body_present=True, live_valid=True, cloud_age=.1, odom_age=.05,
+            registration_running=True, last_match=failed)
+        self.assertIn('重叠不足', status['reason'])
+        self.assertTrue(status['registration_audit_stale'])
+        self.assertFalse(status['last_match_accepted'])
+        self.assertEqual(status['last_match_reason_detail'], failed.reason)
+
+    def test_expired_audit_keeps_reconfirmation_progress_visible(self):
+        tracker, receipt = AlignmentTracker(), SeedReceipt()
+        tracker.set_session('live-a'); tracker.set_seed(np.eye(4))
+        tracker.matrix, tracker.accepted_at = np.eye(4), 1.
+        good = Match(True, np.eye(4), 'accepted')
+        tracker.accept(good, 3., [1.,12.,1.4])
+        status = operator_feedback(tracker, receipt, 3.1, valid=False,
+            body_present=True, live_valid=True, cloud_age=.1, odom_age=.05,
+            registration_running=False, last_match=good)
+        self.assertEqual(status['phase'], 'confirming')
+        self.assertIn('1/3', status['reason'])
+        self.assertTrue(status['registration_audit_stale'])
+
     def saved_start_fixture(self, **kwargs):
         angle = .35
         metadata = {'start_body_pose': {'position':[4., -2., -.299],

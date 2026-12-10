@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate the complete saved map and continuous replay, without ROS or writes."""
 import argparse
+import json
 from pathlib import Path
 
 from louti_bringup.patrol_map import PatrolMap
@@ -19,6 +20,10 @@ def main():
     replay = load_replay_route(saved, args.route)
     if args.route:
         print(f'本次复走使用新录轨迹：{args.route.name}；保存地图不变。', flush=True)
+        alignment = json.loads(args.route.read_text()).get('recording_alignment')
+        if alignment:
+            print(f'录制坐标：起点地图锚定＋连续 LIO；沿途地图未确认 {alignment["map_unconfirmed_samples"]} 帧。'
+                  '这不代替复走时的实时定位检查。', flush=True)
     print(f'已生成连续复走路线：{replay.length_m:.2f} 米，{len(replay.points)} 个连续路径采样。', flush=True)
     print(f'局部短折返已合并：{replay.small_backtracks_removed} 处；'
           f'整理前 {replay.length_before_cleanup_m:.2f} 米 → 执行 {replay.length_m:.2f} 米。', flush=True)

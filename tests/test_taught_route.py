@@ -49,61 +49,98 @@ def capture_at_start(journal=None):
 
 
 class TaughtRouteTests(unittest.TestCase):
-    def test_three_scan_reconfirmation_buffers_actual_stair_poses_then_saves(self):
+    def test_second_stair_flight_records_through_long_map_loss_in_one_frame(self):
         c = capture_at_start()
+        expected = [[0.,0.,.3]]
         stamps = [101.]
-        for i in range(1, 17):
+        for i in range(1, 501):
             t = 1.+i*.1
-            p = [i*.025, 0., .3+i*.015]
-            label = c.step(state_at(t, p, valid=False), t, 100.+t)
-            stamps.append(100.+t)
-            self.assertIn('暂存', label)
-        self.assertEqual(len(c.recorder.positions), 1)
-        self.assertEqual(len(c.pending), 16)
+            # First flight, landing turn, second flight; real Z is retained.
+            if i <= 150:
+                p = [i*.02, 0., .3+i*.008]
+            elif i <= 200:
+                p = [3., (i-150)*.02, 1.5]
+            else:
+                p = [3.-(i-200)*.01, 1., 1.5+(i-200)*.006]
+            valid = i < 180 or i >= 480
+            state = state_at(t, p, valid=valid, shift=.3 if i>=480 else 0.)
+            label = c.step(state, t, 100.+t)
+            expected.append(p); stamps.append(100.+t)
+            if not valid:
+                self.assertIn('按连续 LIO 记录', label)
+        np.testing.assert_allclose(c.recorder.positions, expected)
+        np.testing.assert_allclose(c.recorder.stamps, stamps)
+        self.assertEqual(c.audit['map_unconfirmed_samples'], 300)
+        self.assertAlmostEqual(c.audit['max_confirmed_correction_m'], .3)
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/'new.json'
-            with self.assertRaisesRegex(ValueError, '等待地图确认'):
-                c.save(path)
-            self.assertFalse(path.exists())
-            t = 2.7
-            c.step(state_at(t, [.425,0.,.555], shift=.02), t, 100.+t)
-            stamps.append(100.+t)
-            self.assertEqual(c.recovered_frames, 16)
-            np.testing.assert_allclose(c.recorder.stamps, stamps)
-            # All rising LIO samples survive, transformed only after verification.
-            for i, position in enumerate(c.recorder.positions[1:], 1):
-                np.testing.assert_allclose(position, [i*.025+.02, 0., .3+i*.015])
+            path = Path(folder)/'second_flight.json'
             c.save(path)
             loaded = load_replay_route(c.recorder.map, path)
-            np.testing.assert_allclose(loaded.points[-1], [.445,0.,.555])
+            np.testing.assert_allclose(loaded.points[-1], expected[-1])
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved['recording_alignment']['map_unconfirmed_samples'], 300)
+            np.testing.assert_allclose(saved['recording_alignment']['map_from_world'], np.eye(4))
 
-    def test_recovery_with_large_map_shift_or_rotation_cannot_join_buffer(self):
-        for kind in ('translation', 'rotation'):
-            c = capture_at_start()
-            c.step(state_at(1.1, [.02,0.,.3], valid=False), 1.1, 101.1)
-            restored = state_at(1.2, [.04,0.,.3], shift=.3 if kind=='translation' else 0.)
-            if kind == 'rotation':
-                theta = np.radians(6.)
-                restored['alignment'][:2,:2] = [[np.cos(theta),-np.sin(theta)],[np.sin(theta),np.cos(theta)]]
-            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, '修正'):
-                c.step(restored, 1.2, 101.2)
-            self.assertEqual(len(c.recorder.positions), 1)
-
-    def test_map_reconfirmation_deadline_is_bounded(self):
+    def test_q_saves_continuous_lio_even_if_map_audit_has_not_returned(self):
         c = capture_at_start()
-        for i in range(1, 41):
+        for i in range(1, 101):
             t = 1.+i*.1
-            c.step(state_at(t, [i*.005,0.,.3], valid=False), t, 100.+t)
-        with self.assertRaisesRegex(ValueError, '超过 4 秒'):
-            c.step(state_at(5.2, [.21,0.,.3]), 5.2, 105.2)
+            c.step(state_at(t, [i*.02,0.,.3], valid=False), t, 100.+t)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'still_unconfirmed.json'
+            c.save(path)
+            data = json.loads(path.read_text())
+            self.assertEqual(data['recording_alignment']['map_unconfirmed_samples'], 100)
+            self.assertEqual(data['recording_alignment']['map_confirmed_samples'], 1)
+            self.assertTrue(data['complete'])
+            self.assertIsNotNone(data['recording_alignment']['last_map_warning'])
+            np.testing.assert_allclose(load_replay_route(c.recorder.map,path).points[-1], [2.,0.,.3])
 
-    def test_reconfirmation_never_masks_live_sensor_failure(self):
+    def test_anchor_requires_fresh_verified_start_and_is_not_updated_by_later_icp(self):
+        c = TeachingCapture(TeachingRoute(archive()))
+        for i in range(30):
+            t = i*.1
+            c.step(state_at(t,[0.,0.,.3],valid=False),t,100.+t)
+        self.assertIsNone(c.anchor)
+        self.assertFalse(c.recorder.positions)
+        c.step(state_at(4.,[0.,0.,.3],shift=.1),4.,104.)
+        c.step(state_at(5.,[0.,0.,.3],shift=.1),5.,105.)
+        c.step(state_at(5.1,[.02,0.,.3],shift=1.),5.1,105.1)
+        np.testing.assert_allclose(c.recorder.positions, [[.1,0.,.3],[.12,0.,.3]])
+        self.assertAlmostEqual(c.audit['max_confirmed_correction_m'], .9)
+
+    def test_missing_audit_worker_does_not_end_lio_capture(self):
         c = capture_at_start()
-        s = state_at(1.1, [.02,0.,.3], valid=False)
-        s['live'] = False
-        with self.assertRaisesRegex(ValueError, '实时机身'):
-            c.step(s, 1.1, 101.1)
-        self.assertFalse(c.pending)
+        for i in range(1, 101):
+            t = 1.+i*.1
+            state = state_at(t,[i*.02,0.,.3])
+            state['status_rx'] = state['alignment_rx'] = 1.
+            c.step(state,t,100.+t)
+        self.assertEqual(len(c.recorder.positions),101)
+        self.assertGreater(c.audit['map_unconfirmed_samples'],90)
+        self.assertIn('地图复核未通过',c.step(state,t,100.+t))
+        self.assertEqual(len(c.recorder.positions),101)  # duplicate source stamp ignored
+
+    def test_capture_never_masks_live_failure_identity_change_or_pose_discontinuity(self):
+        changes = [dict(live=False),dict(armed=True),dict(session='other'),
+                   dict(body_stamp=103.), dict(body_stamp=100.9)]
+        for change in changes:
+            c = capture_at_start()
+            state = state_at(1.1,[.02,0.,.3],valid=False); state.update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                c.step(state,1.1,101.1)
+            self.assertEqual(len(c.recorder.positions),1)
+        for p in ([1.,0.,.3],[0.,0.,1.3]):
+            c = capture_at_start()
+            with self.assertRaisesRegex(ValueError,'跳变'):
+                c.step(state_at(1.1,p,valid=False),1.1,101.1)
+        for change in (dict(map_id='other'),dict(calibration_verified=False)):
+            c = capture_at_start(); state = state_at(1.1,[.02,0.,.3],valid=False)
+            state['status'].update(change)
+            with self.assertRaises(ValueError): c.step(state,1.1,101.1)
+        c = capture_at_start()
+        with self.assertRaisesRegex(ValueError,'源时间中断'):
+            c.step(state_at(2.,[.02,0.,.3],valid=False),2.,102.)
 
     def test_interrupted_capture_remains_on_disk_but_is_not_runnable(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -111,16 +148,27 @@ class TaughtRouteTests(unittest.TestCase):
             journal = TeachingJournal(path, archive().map_id)
             c = capture_at_start(journal)
             journal.write(kind='raw', world_body=state_at(1.1,[.02,0.,.3])['body'].tolist(), source_stamp=101.1)
-            c.step(state_at(1.1, [.02,0.,.3], valid=False), 1.1, 101.1)
-            journal.write(kind='interrupted', reason='test interruption')
-            # Readable from disk before shutdown, including accepted prefix.
+            c.step(state_at(1.1,[.02,0.,.3],valid=False),1.1,101.1)
+            journal.write(kind='interrupted',reason='test interruption')
             rows = [json.loads(line) for line in journal.path.read_text().splitlines()]
-            self.assertEqual([row['kind'] for row in rows], ['header','accepted','raw','interrupted'])
-            self.assertFalse(rows[0]['complete'])
-            journal.close()
+            self.assertEqual([row['kind'] for row in rows], ['header','anchor','accepted','raw','accepted','interrupted'])
+            self.assertFalse(rows[0]['complete']); journal.close()
             self.assertFalse(path.exists())
-            with self.assertRaises(ValueError):
-                load_replay_route(archive(), journal.path)
+            with self.assertRaises(ValueError): load_replay_route(archive(),journal.path)
+
+    def test_loaded_anchor_provenance_cannot_claim_unverified_or_wrong_sample_counts(self):
+        c = capture_at_start()
+        for i in range(1,41):
+            t = 1.+i*.1
+            c.step(state_at(t,[i*.05,0.,.3],valid=False),t,100.+t)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'route.json'; c.save(path)
+            saved = json.loads(path.read_text())
+            for change in (dict(anchor_verified=False),dict(map_unconfirmed_samples=0),
+                           dict(anchor_source_stamp=0.),dict(map_from_world=np.zeros((4,4)).tolist())):
+                data = copy.deepcopy(saved); data['recording_alignment'].update(change)
+                path.write_text(json.dumps(data))
+                with self.subTest(change=change), self.assertRaises(ValueError): load_replay_route(archive(),path)
 
     def test_new_route_is_used_for_execution_while_original_map_is_unchanged(self):
         m = archive()
