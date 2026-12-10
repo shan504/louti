@@ -97,6 +97,9 @@ def main(args=None):
             self.get_logger().info('REPLAY_NOISE_V1: <=8 connected points at 6cm; '
                 'zero during confirmation, fresh clear scan releases, repeat obstacle stops')
             self.get_logger().info(f'复走巡航上限 {core.max_speed:.2f} m/s；转弯和终点按需减速')
+            self.get_logger().info(
+                f'复走碰撞范围：机身半径 {physical_radius:.2f} m，额外余量 {core.radius-physical_radius:.2f} m；'
+                '地面边界点需周围实测平面支持才过滤')
 
         def ros_now(self):
             return self.get_clock().now().nanoseconds*1e-9

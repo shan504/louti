@@ -518,7 +518,9 @@ def main(args=None):
             self.reported_fault = ""
             self.status.publish(Bool(data=False))
             self.get_logger().info("RAW_CDR_PASSTHROUGH: raw CDR passthrough 已启用; LiDAR + IMU, zero offset, no Python point conversion")
-            self.get_logger().info("SENSOR_RECEIPT_WATCHDOG: 校验每包到达时的时间戳；断流按实际收包间隔判断，不重复判定缓存帧过期")
+            self.get_logger().info(
+                f"SENSOR_RECEIPT_WATCHDOG: 收包间隔门限={params['stream_timeout_sec']:.3f}s；"
+                f"到达时源龄门限={params['max_age_sec']:.3f}s；保持原始时间戳，不重复判定缓存帧过期")
             self.get_logger().info("Waiting for fresh LiDAR/IMU startup data; sensor output is gated")
 
         def receive(self, stream, msg):

@@ -510,7 +510,8 @@ def main(args=None):
                 route_file.write_text(yaml.safe_dump({'schema': 1, 'frame': 'louti_world',
                     'session_id': self.session, 'map_id': self.map.map_id,
                     'footprint_radius_m': self.map.footprint_radius_m,
-                    'obstacle_inflation_m': self.map.obstacle_inflation_m,
+                    'obstacle_inflation_m': (0. if self.execution_mode == 'replay'
+                                             else self.map.obstacle_inflation_m),
                     'body_waypoints': route_world.tolist()}))
                 log_dir = self.runtime/'logs'
                 log_dir.mkdir(parents=True, exist_ok=True)

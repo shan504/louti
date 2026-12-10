@@ -7,6 +7,7 @@ class SensorTiming:
     odom: float = .30
     cloud: float = .50
     map_cloud: float = .55
+    raw_stream_timeout: float = .50
 
 
 def sensor_timing(profile='mapping'):
@@ -17,7 +18,9 @@ def sensor_timing(profile='mapping'):
         # This is a bounded project budget, not an upstream accuracy setting.
         # Raw stream/command/permission watchdogs and future tolerance stay
         # independent. Never substitute receipt time for the source stamp.
-        return SensorTiming(odom=.70, cloud=.90, map_cloud=.90)
+        # A field LiDAR receipt gap of .501 s tripped the old .50 s latch.
+        # Allow .80 s between packets; incoming packet age is still checked.
+        return SensorTiming(odom=.70, cloud=.90, map_cloud=.90, raw_stream_timeout=.80)
     if profile in ('mapping', 'patrol'):
         return SensorTiming()
     raise ValueError('Unknown sensor timing profile: '+str(profile))

@@ -39,6 +39,8 @@ class SensorTimingTests(unittest.TestCase):
         self.assertEqual(sensor_timing(), sensor_timing('patrol'))
         self.assertEqual(sensor_timing().odom, .3)
         self.assertEqual(sensor_timing().cloud, .5)
+        self.assertEqual(replay.raw_stream_timeout, .8)
+        self.assertEqual(sensor_timing().raw_stream_timeout, .5)
         with self.assertRaises(ValueError):
             sensor_timing('unbounded')
 
@@ -65,6 +67,8 @@ class SensorTimingTests(unittest.TestCase):
                 nodes = {n['executable']:n for n in namespace['setup'](None) if 'executable' in n}
                 timing = sensor_timing(profile)
                 self.assertEqual(nodes['body_adapter']['parameters'][0]['odom_timeout_sec'], timing.odom)
+                self.assertEqual(nodes['sensor_clock']['parameters'][0],
+                                 {'stream_timeout_sec':timing.raw_stream_timeout})
                 gate = nodes['control_gate']['parameters'][0]
                 self.assertEqual((gate['odom_timeout_sec'], gate['cloud_timeout_sec']), (timing.odom, timing.cloud))
                 self.assertNotIn('cmd_timeout_sec', gate)

@@ -76,8 +76,41 @@ class ObstacleCloud:
             self.cluster_sizes[item] = size
         return size
 
+    def ground_boundary_support(self, anchors, candidates):
+        """Filter millimetric boundary noise only with surrounding plane evidence.
+
+        Anchors already passed the ordered-route terrain test. Newly accepted
+        points never become anchors, so this cannot grow a free-space region.
+        Bound the work; candidates beyond the budget remain collision points.
+        """
+        if len(anchors) < 8 or not len(candidates):
+            return set()
+        support = self.points[anchors]
+        tree = cKDTree(support[:, :2])
+        candidates = candidates[:128]
+        distance, neighbors = tree.query(self.points[candidates, :2], k=32,
+                                         distance_upper_bound=.18, workers=1)
+        accepted = set()
+        for index, distances, indices in zip(candidates, distance, neighbors):
+            point = self.points[index]
+            local = support[indices[np.isfinite(distances)]]-point
+            local = np.unique(local[np.abs(local[:, 2]) <= .06], axis=0)
+            if len(local) < 8 or np.any(np.ptp(local[:, :2], axis=0) < .10):
+                continue
+            # No extrapolation across a stair edge or from one side of a wall.
+            if not all(np.any((local[:, 0]*x > .015) & (local[:, 1]*y > .015))
+                       for x, y in ((1, 1), (1, -1), (-1, 1), (-1, -1))):
+                continue
+            design = np.column_stack((local[:, :2], np.ones(len(local))))
+            plane, _, rank, _ = np.linalg.lstsq(design, local[:, 2], rcond=None)
+            if (rank == 3 and np.linalg.norm(plane[:2]) <= math.tan(math.radians(15.))
+                    and np.max(np.abs(design @ plane-local[:, 2])) <= .008
+                    and abs(plane[2]) <= .010):
+                accepted.add(int(index))
+        return accepted
+
     def clear(self, probes, radius, body_height, ground_path=None):
-        self.last_check = {'kind': 'clear'}
+        self.last_check = {'kind': 'clear', 'ground_boundary_filtered': 0}
         probes = np.asarray(probes, dtype=float)
         if (probes.ndim != 2 or probes.shape[1] != 3 or not np.isfinite(probes).all()
                 or np.any(np.abs(probes-self.origin) > [2., 2., 2.])):
@@ -88,6 +121,7 @@ class ObstacleCloud:
         neighborhoods = self.tree.query_ball_point(probes[:, :2], radius, workers=1)
         terrain = set()
         route_distance = {}
+        boundary_filtered = set()
         if ground_path is not None:
             ground_path = np.asarray(ground_path, dtype=float)
             if ground_path.ndim != 2 or ground_path.shape[1] != 3 or len(ground_path) < 2 or not np.isfinite(ground_path).all():
@@ -111,7 +145,13 @@ class ObstacleCloud:
             # The local *ordered* route supplies terrain height along a stair.
             # Equal-XY branches use the lower height, never a higher floor that
             # could erase an obstacle. This is exclusion, not support evidence.
-            terrain = set(ids[points[:, 2] <= body_z-body_height+.14+1e-6].tolist())
+            ceiling = body_z-body_height+.14
+            below = points[:, 2] <= ceiling+1e-6
+            terrain = set(ids[below].tolist())
+            boundary = ids[(~below) & (points[:, 2] <= ceiling+.02)]
+            boundary_filtered = self.ground_boundary_support(ids[below], boundary)
+            terrain.update(boundary_filtered)
+            self.last_check['ground_boundary_filtered'] = len(boundary_filtered)
             route_distance = dict(zip(ids.tolist(), np.sqrt(nearest).tolist()))
         for point, ids in zip(probes, neighborhoods):
             if terrain:
@@ -132,7 +172,8 @@ class ObstacleCloud:
                     cluster_sizes_capped_at_9=sizes[order].tolist(),
                     noise_cluster_max_points=8, cluster_link_m=.06,
                     sparse_in_route_band=bool(np.all(sizes <= 8) and np.all(distances <= .30)),
-                    radius_m=float(radius), terrain_points_excluded=int(len(terrain)))
+                    radius_m=float(radius), terrain_points_excluded=int(len(terrain)),
+                    ground_boundary_filtered=len(boundary_filtered))
                 return False
         return True
 

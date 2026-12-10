@@ -38,7 +38,8 @@ def setup(context):
             'output_data_type': 0, 'frame_id': frame,
             'user_config_path': '/project-config/local/elevator/livox.json',
         }], remappings=[('/livox/lidar', '/louti/raw/lidar'), ('/livox/imu', '/louti/raw/imu')])
-    clock = Node(package='louti_bringup', executable='sensor_clock', output='screen')
+    clock = Node(package='louti_bringup', executable='sensor_clock', output='screen',
+        parameters=[{'stream_timeout_sec': timing.raw_stream_timeout}])
     lio = Node(package='lio', executable='lio', name='louti_elevator_lio', output='screen',
         sigterm_timeout='50', sigkill_timeout='5',
         parameters=[{'config_path': 'root_config.yaml', 'world_frame': 'louti_world',

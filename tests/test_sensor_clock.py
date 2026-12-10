@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/louti_bringup"))
 from louti_bringup.sensor_clock import (NS, Sample, SensorClock, StartupSensorClock,
                                        AlignedSample, aligned_message, serialized_sensor_stamp)
+from louti_bringup.sensor_timing import sensor_timing
 
 
 class SensorClockTests(unittest.TestCase):
@@ -245,6 +246,37 @@ class SensorClockTests(unittest.TestCase):
         self.assertEqual(clock.accept(self.packet('imu', dt=505_000_000)), [])
         self.assertIn('lidar: receipt_gap=0.505s', clock.fault)
         self.assertNotIn('imu: receipt_gap=', clock.fault)
+
+    def test_replay_receipt_budget_accepts_501ms_and_latches_after_800ms(self):
+        for missing, active in [('lidar', 'imu'), ('imu', 'lidar')]:
+            with self.subTest(missing=missing):
+                clock = SensorClock(stream_timeout_sec=sensor_timing('replay').raw_stream_timeout)
+                clock.accept(self.packet('lidar'))
+                clock.accept(self.packet('imu'))
+                self.assertTrue(clock.healthy(self.ROS, self.MONO))
+                for dt in (500_000_000, 501_000_000, 700_000_000, 800_000_000):
+                    self.assertTrue(clock.accept(self.packet(active, dt=dt)), clock.fault)
+                    self.assertTrue(clock.healthy(self.ROS+dt, self.MONO+dt), clock.fault)
+                self.assertFalse(clock.healthy(self.ROS+801_000_000, self.MONO+801_000_000))
+                self.assertIn(missing+': receipt_gap=0.801s > 0.800s', clock.fault)
+                self.assertEqual(clock.accept(self.packet(missing, dt=802_000_000)), [])
+
+    def test_replay_gap_recovery_preserves_stamp_and_rejects_stale_arrival(self):
+        for age in (120_000_000, 501_000_000):
+            clock = SensorClock(stream_timeout_sec=sensor_timing('replay').raw_stream_timeout)
+            clock.accept(self.packet('lidar'))
+            clock.accept(self.packet('imu'))
+            self.assertTrue(clock.healthy(self.ROS, self.MONO))
+            clock.accept(self.packet('imu', dt=500_000_000))
+            sample = self.packet('lidar', dt=600_000_000, source_dt=600_000_000-age)
+            result = clock.accept(sample)
+            if age == 120_000_000:
+                self.assertEqual(result[-1].stamp_ns, sample.source_ns)
+                self.assertTrue(clock.healthy(self.ROS+600_000_000, self.MONO+600_000_000))
+            else:
+                self.assertEqual(result, [])
+                self.assertIn('arrival_age=0.501s, limit=0.500s', clock.fault)
+            self.assertEqual(clock.offset_ns, 0)
 
     def test_actual_imu_silence_is_detected_while_lidar_continues(self):
         clock = self.ready()
