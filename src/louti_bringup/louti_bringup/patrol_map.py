@@ -268,7 +268,7 @@ def detect_floors(cloud, trajectory, body_height=.4, floor_body_z=None):
     return floors
 
 
-def _floor_nodes(cloud, floor, radius=.22, resolution=GRID_RESOLUTION):
+def _floor_nodes(cloud, floor, radius=.22, resolution=GRID_RESOLUTION, obstacle_inflation_m=0.):
     ground_z, body_height = floor['z'], floor['body_height']
     support = cloud[np.abs(cloud[:, 2]-ground_z) <= .07, :3]
     if len(support) < 10:
@@ -285,7 +285,7 @@ def _floor_nodes(cloud, floor, radius=.22, resolution=GRID_RESOLUTION):
     keep = (distances.reshape(-1, len(probes)) <= .13).all(axis=1)
     obstacles = cloud[(cloud[:, 2] > ground_z+.14) & (cloud[:, 2] < ground_z+body_height+.27), :2]
     if len(obstacles):
-        keep &= cKDTree(obstacles).query(xy, workers=1)[0] > radius
+        keep &= cKDTree(obstacles).query(xy, workers=1)[0] > radius + obstacle_inflation_m
     z = support[indices.reshape(-1, len(probes))[:, 0], 2] + body_height
     return np.column_stack((xy[keep], z[keep])), cells[keep]
 
@@ -397,12 +397,14 @@ def _clear_connector(cloud, cloud_tree, xy_tree, first, last, body_height,
     return True
 
 
-def build_graph(cloud, trajectory, floors, radius=.22):
+def build_graph(cloud, trajectory, floors, radius=.22, obstacle_inflation_m=.02):
     """Build supported floor cells plus source-order stair/landing connectors."""
+    if not .15 <= radius <= .40 or not 0. <= obstacle_inflation_m <= .10:
+        raise ValueError('Physical footprint and obstacle margin are invalid')
     arrays, node_floors, edges = [], [], []
     offset = 0
     for f, floor in enumerate(floors):
-        nodes, cells = _floor_nodes(cloud, floor, radius)
+        nodes, cells = _floor_nodes(cloud, floor, radius, obstacle_inflation_m=obstacle_inflation_m)
         arrays.append(nodes)
         node_floors.extend([f] * len(nodes))
         lookup = {tuple(cell): offset+i for i, cell in enumerate(cells)}
@@ -456,13 +458,15 @@ def build_graph(cloud, trajectory, floors, radius=.22):
     return nodes, np.asarray(edges, dtype=np.int32), np.asarray(node_floors, dtype=np.int16)
 
 
-def map_digest(arrays, floors):
+def map_digest(arrays, floors, collision_policy=None):
     digest = hashlib.sha256()
     for array in arrays:
         digest.update(str(array.shape).encode())
         digest.update(str(array.dtype).encode())
         digest.update(array.tobytes())
     digest.update(json.dumps(floors, sort_keys=True).encode())
+    if collision_policy is not None:
+        digest.update(json.dumps(collision_policy, sort_keys=True).encode())
     return digest.hexdigest()
 
 
@@ -474,11 +478,21 @@ def write_map(destination, cloud, trajectory, quaternions, floors, nodes, edges,
     snap_limit = float(metadata.get('max_goal_snap_m', .35))
     if not math.isfinite(snap_limit) or not .15 <= snap_limit <= .50:
         raise ValueError('Goal click snap limit must be 0.15..0.50 m')
-    result = dict(metadata, schema=MAP_SCHEMA, frame=FRAME, map_id=map_digest(packed, floors), floors=floors,
+    policy = {'footprint_radius_m': float(metadata.get('footprint_radius_m', .22)),
+              'obstacle_inflation_m': float(metadata.get('obstacle_inflation_m', .02))}
+    if not .15 <= policy['footprint_radius_m'] <= .40 or not 0. <= policy['obstacle_inflation_m'] <= .10:
+        raise ValueError('Physical footprint and obstacle margin are invalid')
+    start_pose = metadata.get('start_body_pose',
+        {'position': trajectory[0].tolist(), 'orientation': quaternions[0].tolist()})
+    if (not np.allclose(start_pose['position'], trajectory[0], atol=1e-6, rtol=0.) or
+            not np.allclose(start_pose['orientation'], quaternions[0], atol=1e-6, rtol=0.)):
+        raise ValueError('Saved start pose does not match the surveyed trajectory')
+    result = dict(metadata, schema=MAP_SCHEMA, frame=FRAME, identity_version=2,
+                  map_id=map_digest(packed, floors, policy), floors=floors,
                   body_height=float(np.median([f['body_height'] for f in floors])),
-                  resolution=GRID_RESOLUTION, footprint_radius_m=.22,
+                  resolution=GRID_RESOLUTION, **policy,
                   max_goal_snap_m=snap_limit, graph='observed floor support plus saved surveyed 3D stair trajectory',
-                  start_body_pose={'position': trajectory[0].tolist(), 'orientation': quaternions[0].tolist()})
+                  start_body_pose=start_pose)
     destination.mkdir(parents=True)
     np.savez_compressed(destination / 'map.npz', cloud=packed[0], trajectory=packed[1],
                         trajectory_quaternions=packed[2], nodes=packed[3], edges=packed[4], node_floor=packed[5])
@@ -495,6 +509,10 @@ class PatrolMap:
         self.map_id = self.metadata['map_id']
         self.floors = self.metadata['floors']
         self.body_height = float(self.metadata['body_height'])
+        self.footprint_radius_m = float(self.metadata.get('footprint_radius_m', .22))
+        self.obstacle_inflation_m = float(self.metadata.get('obstacle_inflation_m', 0.))
+        if not .15 <= self.footprint_radius_m <= .40 or not 0. <= self.obstacle_inflation_m <= .10:
+            raise ValueError('Physical footprint and obstacle margin are invalid')
         self.max_goal_snap_m = float(self.metadata.get('max_goal_snap_m', .35))
         if not math.isfinite(self.max_goal_snap_m) or not .15 <= self.max_goal_snap_m <= .50:
             raise ValueError('Goal click snap limit must be 0.15..0.50 m')
@@ -509,8 +527,13 @@ class PatrolMap:
         if (self.edges.dtype.kind not in 'iu' or self.edges.min() < 0 or self.edges.max() >= len(self.nodes)
                 or self.node_floor.shape != (len(self.nodes),) or len(self.nodes) > MAX_NODES):
             raise ValueError('Prepared map graph indices are invalid')
+        identity_version = self.metadata.get('identity_version', 1)
+        if identity_version not in (1, 2):
+            raise ValueError('Unsupported prepared map identity version')
+        policy = ({'footprint_radius_m': self.footprint_radius_m, 'obstacle_inflation_m': self.obstacle_inflation_m}
+                  if identity_version == 2 else None)
         if map_digest([self.cloud, self.trajectory, self.trajectory_quaternions, self.nodes,
-                       self.edges, self.node_floor], self.floors) != self.map_id:
+                       self.edges, self.node_floor], self.floors, policy) != self.map_id:
             raise ValueError('Prepared map integrity mismatch; re-prepare the original run under a new name')
         self._tree = cKDTree(self.nodes)
         self._cloud_tree = cKDTree(self.cloud[:, :3])
@@ -522,6 +545,22 @@ class PatrolMap:
                 raise ValueError('Prepared map contains a long/zero navigation edge')
             self._adjacency[a].append((int(b), distance))
             self._adjacency[b].append((int(a), distance))
+        self._component = np.full(len(self.nodes), -1, dtype=int)
+        self._component_sizes = []
+        for initial in range(len(self.nodes)):
+            if self._component[initial] >= 0:
+                continue
+            number = len(self._component_sizes)
+            pending, count = [initial], 0
+            self._component[initial] = number
+            while pending:
+                current = pending.pop()
+                count += 1
+                for nxt, _ in self._adjacency[current]:
+                    if self._component[nxt] < 0:
+                        self._component[nxt] = number
+                        pending.append(nxt)
+            self._component_sizes.append(count)
 
     def floor(self, floor_id):
         matches = [floor for floor in self.floors if floor['id'] == floor_id]
@@ -547,13 +586,14 @@ class PatrolMap:
                              f"({safe[0]:.2f}, {safe[1]:.2f})，距离 {distances[nearest]:.2f} 米，超过 {self.max_goal_snap_m:.2f} 米范围。")
         return self.nodes[ids[nearest]].copy()
 
-    def _nearest(self, xyz):
+    def _nearest(self, xyz, role='机器狗或目标'):
         xyz = np.asarray(xyz, dtype=float)
         if xyz.shape != (3,) or not np.isfinite(xyz).all():
             raise ValueError('Expected finite body XYZ goal')
         distance, node = self._tree.query(xyz, workers=1)
         if distance > .40:
-            raise ValueError('Robot/goal is outside the prepared traversable graph')
+            raise ValueError('Robot/goal is outside the prepared traversable graph\n'
+                f'{role} XYZ={np.round(xyz, 3).tolist()}；最近通路 XYZ={np.round(self.nodes[node], 3).tolist()}，距离 {distance:.3f} 米。')
         if distance > 1e-6:
             floor_index = int(self.node_floor[node])
             if floor_index < 0 and distance > .08:
@@ -563,6 +603,97 @@ class PatrolMap:
                                     xyz, self.nodes[node], height, require_footprint=floor_index >= 0):
                 raise ValueError('Connection to route crosses an obstacle or unobserved floor support')
         return int(node)
+
+    def _survey_body_clear(self, path, floor):
+        """Check the body cylinder, with an independent extra obstacle margin.
+
+        The floor itself is excluded by observed ground height, not by shrinking
+        the robot's horizontal radius. This is only for a recorded start prefix.
+        """
+        radius = self.footprint_radius_m+self.obstacle_inflation_m
+        for first, last in zip(path, path[1:]):
+            length = float(np.linalg.norm(last-first))
+            if length > .351:
+                return False
+            samples = first + np.linspace(0., 1., max(2, int(math.ceil(length/.04))+1))[:, None]*(last-first)
+            for p in samples:
+                ids = self._cloud_xy_tree.query_ball_point(p[:2], radius)
+                heights = self.cloud[ids, 2]
+                if np.any((heights > floor['z']+.14) & (heights < p[2]+.27)):
+                    return False
+        return True
+
+    def _survey_start_attachment(self, xyz, end=None):
+        """Follow a bounded, ordered *actually surveyed* startup prefix.
+
+        The original first metres can lack ground returns in the LiDAR blind
+        area. Their recorded motion remains evidence of that narrow corridor;
+        no other unknown grid cell becomes traversable and no direct shortcut
+        to the nearest visible green cell is allowed.
+        """
+        xyz = np.asarray(xyz, dtype=float)
+        if xyz.shape != (3,) or not np.isfinite(xyz).all():
+            raise ValueError('Invalid robot start XYZ')
+        raw = self.trajectory[spatial_trajectory(self.trajectory, .04)]
+        prefix = [raw[0]]
+        arc = 0.
+        for p in raw[1:]:
+            step = float(np.linalg.norm(p-prefix[-1]))
+            if step > .35 or arc+step > 2. or abs(p[2]-raw[0, 2]) > .20:
+                break
+            if step > 1e-6:
+                prefix.append(p)
+                arc += step
+        if len(prefix) < 2:
+            raise ValueError('保存轨迹的起始连续段不足，不能连接当前起点')
+        prefix = np.asarray(prefix)
+        a, delta = prefix[:-1], np.diff(prefix, axis=0)
+        ratio = np.clip(np.sum((xyz-a)*delta, axis=1)/np.sum(delta*delta, axis=1), 0., 1.)
+        projected = a+ratio[:, None]*delta
+        gaps = np.linalg.norm(projected-xyz, axis=1)
+        segment = int(np.argmin(gaps))
+        if gaps[segment] > .15:
+            raise ValueError(f'当前起点距已走过的建图起始轨迹 {gaps[segment]:.3f} 米，不能跨未知区域连接')
+        floor = min(self.floors, key=lambda f: abs(float(f['body_z'])-float(xyz[2])))
+        if abs(float(floor['body_z'])-float(xyz[2])) > .25:
+            raise ValueError('当前起点高度不在已走过的起始楼层')
+        path = [xyz.copy(), projected[segment].copy()]
+        component = None if end is None else self._component[end]
+        for p in prefix[segment+1:]:
+            if np.linalg.norm(p-path[-1]) > 1e-6:
+                path.append(p.copy())
+            if not self._survey_body_clear(np.asarray(path[-2:]), floor):
+                raise ValueError('保存的起始通路被地图中的障碍占据，不能绕过机身净空检查')
+            ids = self._tree.query_ball_point(p, .15)
+            ids.sort(key=lambda n: float(np.linalg.norm(self.nodes[n]-p)))
+            for node in ids:
+                if self._component_sizes[self._component[node]] < 2 or (component is not None and self._component[node] != component):
+                    continue
+                if not self._survey_body_clear(np.asarray([p, self.nodes[node]]), floor):
+                    continue
+                if not self._survey_body_clear(np.asarray(path[:2]), floor):
+                    raise ValueError('当前位置到已走过起始轨迹之间存在障碍')
+                joined = np.asarray([*path, self.nodes[node].copy()])
+                return int(node), joined
+        raise ValueError('已走过的两米起始轨迹内，没有连接目标所在通路的入口；没有扩大未知区域')
+
+    def start_attachment_report(self):
+        start = np.asarray(self.metadata['start_body_pose']['position'], dtype=float)
+        distance, nearest = self._tree.query(start, workers=1)
+        try:
+            try:
+                node = self._nearest(start, '保存的起点')
+                if self._component_sizes[self._component[node]] < 2:
+                    raise ValueError('Saved start graph node is isolated')
+                reason = '保存起点已在可用通路上'
+            except ValueError:
+                node, _ = self._survey_start_attachment(start)
+                reason = '沿实际走过的有序起始轨迹接入通路，未填充未知地面'
+            return {'attached': True, 'reason': reason, 'node': int(node),
+                    'distance_m': float(distance), 'candidate_nodes': [int(node)]}
+        except ValueError as exc:
+            return {'attached': False, 'reason': str(exc), 'node': None,
+                    'distance_m': float(distance), 'candidate_nodes': []}
 
     def _search(self, start, end):
         queue, costs, previous = [(0., start)], {start: 0.}, {}
@@ -591,8 +722,20 @@ class PatrolMap:
             if isinstance(goal, dict):
                 goal = self.snap_goal(goal['floor_id'], goal['x'], goal['y'])
             goal = np.asarray(goal, dtype=float)
-            ids = self._search(self._nearest(current), self._nearest(goal))
-            for p in [*self.nodes[ids], goal]:
+            end = self._nearest(goal, '目标点')
+            prefix = []
+            try:
+                start = self._nearest(current, '机器狗当前起点')
+                if self._component[start] != self._component[end]:
+                    raise ValueError('No observed connected route: 当前最近通路与目标不连通')
+            except ValueError as direct_error:
+                try:
+                    start, startup_path = self._survey_start_attachment(current, end)
+                    prefix = list(startup_path[1:])
+                except ValueError as attachment_error:
+                    raise ValueError(f'{direct_error}\n起始实测轨迹接入失败：{attachment_error}') from attachment_error
+            ids = self._search(start, end)
+            for p in [*prefix, *self.nodes[ids], goal]:
                 distance = np.linalg.norm(p - route[-1])
                 if distance < .025:
                     continue

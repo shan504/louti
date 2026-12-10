@@ -11,7 +11,7 @@ owned() {
     || die "$1 is not owned by the indoor project."
 }
 usage() {
-  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | repair SOURCE_MAP NEW_MAP | start MAP_NAME [--detach] | restart MAP_NAME [--detach] | status | logs | raw-logs | stop | shutdown'
+  printf '%s\n' 'Usage: bash scripts/patrol.sh deps | self-test | prepare RUN_DIRECTORY MAP_NAME | repair SOURCE_MAP NEW_MAP | refine SOURCE_MAP NEW_MAP | start MAP_NAME [--detach] | restart MAP_NAME [--detach] | status | logs | raw-logs | stop | shutdown'
 }
 [[ $# -ge 1 ]] || { usage; exit 1; }
 action="$1"; shift
@@ -27,8 +27,8 @@ fi
 docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the project runtime/bin on PATH.'
 [[ ! -L "$root/runtime" ]] || die 'The indoor runtime directory must not be a symlink.'
 case "$action" in
-  repair)
-    [[ $# -eq 2 ]] || die 'repair requires SOURCE_MAP and NEW_MAP.'
+  repair|refine)
+    [[ $# -eq 2 ]] || die "$action requires SOURCE_MAP and NEW_MAP."
     name_ok "$1"; name_ok "$2"
     source_map="$root/runtime/patrol/maps/$1"
     [[ -s "$source_map/metadata.json" && -s "$source_map/map.npz" && ! -L "$source_map" ]] || die 'Prepared source map is absent.'
@@ -38,14 +38,20 @@ case "$action" in
       [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]] || die 'Stop patrol first to preserve a stable goal queue.'
     fi
     docker image inspect "$image" >/dev/null 2>&1 || die 'Patrol image is absent.'
+    processor=repair_patrol_map.py
+    options=(--queue-name last_session)
+    if [[ "$action" == refine ]]; then
+      processor=refine_patrol_map.py
+      options=(--obstacle-inflation-m 0.02)
+    fi
     docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
       --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \
       -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
       --mount "type=bind,src=$root,dst=/project-code,readonly" \
       --mount "type=bind,src=$root/runtime,dst=/project-code/runtime" \
       --entrypoint /bin/bash "$image" /project-code/docker/elevator-entrypoint.sh \
-      python3 /project-code/scripts/repair_patrol_map.py \
-      --source "/project-code/runtime/patrol/maps/$1" --name "$2" --root /project-code --queue-name last_session
+      python3 "/project-code/scripts/$processor" \
+      --source "/project-code/runtime/patrol/maps/$1" --name "$2" --root /project-code "${options[@]}"
     ;;
   restart)
     [[ $# -eq 1 ]] || die 'restart requires MAP_NAME.'

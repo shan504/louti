@@ -9,7 +9,7 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from louti_bringup.configuration import robot_config
+from louti_bringup.configuration import robot_config, patrol_collision_radius
 
 
 def setup(context):
@@ -37,6 +37,7 @@ def setup(context):
         'grid_map.frame_id': 'louti_world', 'grid_map.sliding_map_frame_id': 'louti_sliding',
         'grid_map.ground_height': float(points[:, 2].min()-2.),
         'grid_map.body_height': cfg['body_height_m'], 'grid_map.cloud_is_world': True,
+        'grid_map.double_cylinder_radius': patrol_collision_radius(route),
         'grid_map.need_extrinsic': False, 'grid_map.sensor_type': 'lidar',
     })
     common = [('execution_enabled', '/louti/patrol/execution_enabled'),

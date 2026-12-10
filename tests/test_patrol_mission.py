@@ -13,6 +13,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'src/louti_bringup'))
 from louti_bringup.patrol_mission_core import CommandFeedback, Goal, Mission
+from louti_bringup.patrol_mission import plan_saved_route
 
 
 def node_method(name, namespace):
@@ -25,6 +26,37 @@ def node_method(name, namespace):
 
 def line(start, end, count=11):
     return np.linspace(start, end, count)
+
+
+class SavedRouteWorkerTests(unittest.TestCase):
+    def test_failed_robot_start_reports_map_coordinate_and_actual_resumed_goal_number(self):
+        goal = Goal.parse({'floor_id':'floor_2', 'position':[3., 4., 3.46], 'yaw':0.})
+        def blocked(start, goals):
+            raise ValueError('机器人距离最近可通行单元 0.650 米，超过 0.400 米')
+        with self.assertRaises(ValueError) as caught:
+            plan_saved_route(SimpleNamespace(plan=blocked), [1., 2., .294], [goal], goal_offset=2)
+        text = str(caught.exception)
+        self.assertIn('第 3 个目标规划失败', text)
+        self.assertIn('机器人起点 (1.000, 2.000, 0.294)', text)
+        self.assertIn('floor_2 目标 (3.000, 4.000, 3.460)', text)
+        self.assertIn('louti_map', text)
+        self.assertIn('0.650 米', text)
+
+    def test_later_leg_keeps_order_and_reports_previous_target_as_its_start(self):
+        goals = [Goal.parse({'floor_id':'floor_1', 'position':[1., 0., .294], 'yaw':0.}),
+                 Goal.parse({'floor_id':'floor_2', 'position':[2., 0., 3.46], 'yaw':0.})]
+        calls = []
+        def plan(start, targets):
+            calls.append((start.copy(), np.asarray(targets[0]).copy()))
+            if len(calls) == 2:
+                raise ValueError('楼层之间没有已观测连通路线')
+            return np.vstack([start, targets[0]])
+        with self.assertRaisesRegex(ValueError, '第 2 个目标规划失败：上一目标点') as caught:
+            plan_saved_route(SimpleNamespace(plan=plan), [0., 0., .294], goals)
+        np.testing.assert_array_equal(calls[0][0], [0., 0., .294])
+        np.testing.assert_array_equal(calls[1][0], goals[0].position)
+        np.testing.assert_array_equal(calls[1][1], goals[1].position)
+        self.assertIn('楼层之间没有已观测连通路线', str(caught.exception))
 
 
 class MissionTests(unittest.TestCase):

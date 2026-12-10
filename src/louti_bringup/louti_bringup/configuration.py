@@ -4,6 +4,19 @@ from pathlib import Path
 import yaml
 
 
+def patrol_collision_radius(route):
+    """Keep physical body clearance separate from additional obstacle padding."""
+    keys = ('footprint_radius_m', 'obstacle_inflation_m')
+    if not any(key in route for key in keys):
+        return .25  # Previously prepared execution files retain their policy.
+    radius, padding = (route.get(key) for key in keys)
+    if (type(radius) not in (int, float) or type(padding) not in (int, float)
+            or not math.isfinite(radius) or not math.isfinite(padding)
+            or not .15 <= radius <= .4 or not 0 <= padding <= .1):
+        raise ValueError('Invalid physical footprint or extra obstacle inflation')
+    return float(radius + padding)
+
+
 def robot_config(path):
     data=yaml.safe_load(Path(path).read_text())
     if not isinstance(data,dict) or data.get('schema')!=1:

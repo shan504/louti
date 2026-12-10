@@ -115,18 +115,25 @@ class PatrolLayoutTests(unittest.TestCase):
                 self.assertLessEqual(len(panels[key]['buttonText']),4)
         self.assertEqual(panels['Publish!louti_floor_2']['foxglovePanelTitle'],'切换楼层')
 
-    def test_validated_floor_overlay_is_visible_above_muted_context(self):
+    def test_contiguous_free_floor_surface_keeps_unknown_transparent_and_cells_optional(self):
         panels=self.source['configById']
         right=panels['3D!g2goal']['topics']
-        self.assertTrue(right['/louti/patrol/floor_walkable']['visible'])
+        self.assertFalse(right['/louti/patrol/floor_walkable']['visible'])
+        surface=right['/louti/patrol/floor_grid']
+        self.assertTrue(surface['visible'])
+        self.assertEqual(surface['colorMode'],'custom')
+        self.assertEqual(surface['minColor'],'#9fb9caa6')
+        self.assertEqual(surface['unknownColor'],'#00000000')
+        self.assertNotEqual(surface['minColor'],surface['maxColor'])
         context=right['/louti/patrol/floor_cloud']
         self.assertTrue(context['visible'])
         self.assertEqual(context['colorMode'],'flat')
         self.assertEqual(context['flatColor'],'#8f9aa066')
         self.assertLess(context['pointSize'],1)
         self.assertEqual(panels['3D!g2initial']['topics']['/louti/patrol/map_cloud']['colorMode'],'colormap')
-        self.assertIn('绿色可选区域',panels['Markdown!louti_help']['markdown'])
-        self.assertIn('没有绿色的区域不能选点',panels['Markdown!louti_help']['markdown'])
+        self.assertIn('浅色可通行地面',panels['Markdown!louti_help']['markdown'])
+        self.assertIn('未确认地面不作通行显示',panels['Markdown!louti_help']['markdown'])
+        self.assertNotIn('绿色可选区域',panels['Markdown!louti_help']['markdown'])
 
     def test_instructions_distinguish_selecting_publishing_and_acceptance(self):
         help_panel=self.source['configById']['Markdown!louti_help']

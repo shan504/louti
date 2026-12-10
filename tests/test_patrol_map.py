@@ -13,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src/louti_bringup'))
 from louti_bringup.patrol_map import (PatrolMap, build_graph, detect_floors, discover_clouds,
-    load_calibration, load_cloud_archive, load_trajectory, read_pcd, repair_floor_levels, write_map)
+    load_calibration, load_cloud_archive, load_trajectory, map_digest, read_pcd, repair_floor_levels, write_map)
 
 
 def write_pcd(path, points, encoding='binary', extra=False):
@@ -204,6 +204,69 @@ class PatrolMapTests(unittest.TestCase):
         saved = self.lower_tread_decoy(include_upper=False)
         with self.assertRaisesRegex(ValueError, '没有'):
             repair_floor_levels(saved)
+
+    def blind_start_map(self, wall=False):
+        start = np.array([-.209, -.04, -.2])
+        nodes = np.array([[.442,-.036,-.207],[.576,-.025,-.218],[.73,-.02,-.245],
+                          [.90,0,-.27],[1.08,0,-.299],[1.24,0,-.299]])
+        floor = {'id':'floor_1','label':'一楼','z':-.593,'body_z':-.299,'body_height':.294}
+        cloud = np.array([[x,y,-.593,1.] for x in np.arange(.6,2,.06) for y in np.arange(-.8,.8,.06)])
+        if wall:
+            barrier = np.array([[.10,y,z,2.] for y in np.arange(-.6,.6,.03) for z in np.arange(-.4,.1,.03)])
+            cloud = np.vstack([cloud,barrier])
+        # Large stationary prefix must not consume the 2m travelled-distance
+        # budget: these are source mm-level pose fluctuations, not walking.
+        jitter = np.tile(start, (3000,1))
+        jitter[:,1] += np.sin(np.arange(len(jitter)))*.001
+        move = start + np.linspace(0.,1.,80)[:,None]*(nodes[0]-start)
+        trajectory = np.vstack([jitter,move,nodes[1:]])
+        q = np.tile([0.,0.,0.,1.],(len(trajectory),1))
+        edges = np.array([(i,i+1) for i in range(len(nodes)-1)],dtype=np.int32)
+        node_floor = np.array([-1,-1,-1,-1,0,0],dtype=np.int16)
+        destination = self.root / ('start_wall' if wall else 'blind_start')
+        write_map(destination,cloud,trajectory,q,[floor],nodes,edges,node_floor,
+                  {'name':destination.name,'footprint_radius_m':.22,'obstacle_inflation_m':.02})
+        return PatrolMap(destination),start
+
+    def test_actual_651mm_start_gap_uses_ordered_surveyed_prefix_not_green_radius(self):
+        map_,start = self.blind_start_map()
+        self.assertAlmostEqual(map_._tree.query(start)[0], .65105, places=4)
+        report = map_.start_attachment_report()
+        self.assertTrue(report['attached'],report)
+        path = map_.plan(start,[map_.nodes[-1]])
+        np.testing.assert_allclose(path[0],start)
+        np.testing.assert_allclose(path[-1],map_.nodes[-1])
+        self.assertGreater(len(path[path[:,0] < .442]), 8)
+        self.assertGreater(np.ptp(path[:,2]), .09)
+        self.assertLessEqual(np.linalg.norm(np.diff(path,axis=0),axis=1).max(),.200001)
+        # Ground-view free nodes are unchanged; unknown cells were not filled.
+        self.assertEqual(np.count_nonzero(map_.node_floor==0),2)
+
+    def test_survey_prefix_does_not_bypass_wall_or_off_trace_unknown_start(self):
+        blocked,start = self.blind_start_map(wall=True)
+        self.assertFalse(blocked.start_attachment_report()['attached'])
+        with self.assertRaisesRegex(ValueError,'障碍'):
+            blocked.plan(start,[blocked.nodes[-1]])
+        valid,start = self.blind_start_map()
+        with self.assertRaisesRegex(ValueError,'未知'):
+            valid.plan(start+[0.,.30,0.],[valid.nodes[-1]])
+
+    def test_collision_margin_is_separate_and_legacy_map_identity_still_loads(self):
+        map_,_ = self.blind_start_map()
+        self.assertEqual(map_.footprint_radius_m,.22)
+        self.assertEqual(map_.obstacle_inflation_m,.02)
+        data = json.loads((map_.directory/'metadata.json').read_text())
+        original_id=data['map_id']
+        arrays=[map_.cloud,map_.trajectory,map_.trajectory_quaternions,map_.nodes,map_.edges,map_.node_floor]
+        self.assertNotEqual(original_id,map_digest(arrays,map_.floors,
+            {'footprint_radius_m':.22,'obstacle_inflation_m':0.}))
+        data.pop('identity_version')
+        data.pop('obstacle_inflation_m')
+        data['map_id']=map_digest(arrays,map_.floors)
+        (map_.directory/'metadata.json').write_text(json.dumps(data))
+        legacy=PatrolMap(map_.directory)
+        self.assertEqual(legacy.obstacle_inflation_m,0.)
+        self.assertEqual(legacy.footprint_radius_m,.22)
 
     def test_changed_archive_cannot_reuse_map_identity(self):
         map_ = self.make_stacked_map()

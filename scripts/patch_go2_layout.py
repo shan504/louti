@@ -62,10 +62,10 @@ INSTRUCTIONS = '''**固定起点启动：无需手点初始位姿**
 1. **放回起点**：机器狗放在本次地图的建图起点，朝向与建图开始时一致，保持静止。
 2. **校准点位时钟**：[点击打开校准页](http://192.168.1.230:8767)。用 Foxglove 所在电脑的浏览器打开；服务重启后重新校准。
 3. **等待自动定位**：确认顶部状态已显示定位有效，再开始巡检。
-4. **选楼层、加目标**：点蓝色楼层按钮，确认“当前楼层”已改变。激活右图发布箭头，选择 **2D 位姿**，在**绿色可选区域**点击并拖出朝向。地图出现编号且队列增加，才算成功；失败原因看“操作反馈”。
+4. **选楼层、加目标**：点蓝色楼层按钮，确认“当前楼层”已改变。激活右图发布箭头，选择 **2D 位姿**，在**浅色可通行地面**点击并拖出朝向。地图出现编号且队列增加，才算成功；失败原因看“操作反馈”。
 5. **开始巡检**：点绿色按钮，查看上方是否接受或说明尚未满足的条件。
 
-灰色点云仅供观察；没有绿色的区域不能选点。普通选择工具不会添加目标。
+浅色地面表示地图已有的可通行区域；灰色点云用于辨认现场，未确认地面不作通行显示。普通选择工具不会添加目标。
 
 **可选校正**：位置改变时可手动校正。右键或长按发布箭头，选 **2D 位姿估计**，在实际位置拖出朝向。
 '''
@@ -107,13 +107,17 @@ def patch_layout(source, floors=None):
         PREFIX+'goals': {'visible': True}, PREFIX+'route': {'visible': True,'lineWidth':.04},
     }
     panels[right].update(fixedFrame='louti_selected_floor', followTf='louti_selected_floor',
-                         foxglovePanelTitle='绿色区域内选点 · 发布箭头拖出朝向')
+                         foxglovePanelTitle='楼层导航 · 点击地面并拖出朝向')
     panels[right]['cameraState'].update(perspective=False, phi=0, thetaOffset=0)
     panels[right]['topics'] = {
-        PREFIX+'floor_grid': {'visible':True,'colorMode':'map','alpha':.25},
+        # Native OccupancyGrid custom colors render adjacent known free cells
+        # as one surface. Unknown (-1) cells stay fully transparent.
+        PREFIX+'floor_grid': {'visible':True,'colorMode':'custom',
+                             'minColor':'#9fb9caa6','maxColor':'#c34f4f99',
+                             'unknownColor':'#00000000','invalidColor':'#f59e0b99'},
         PREFIX+'floor_cloud': {'visible':True,'pointSize':.7,'colorMode':'flat',
                               'flatColor':'#8f9aa066','decayTime':0},
-        PREFIX+'floor_walkable': {'visible':True}, PREFIX+'floor_goals': {'visible':True},
+        PREFIX+'floor_walkable': {'visible':False}, PREFIX+'floor_goals': {'visible':True},
         PREFIX+'floor_live_cloud': {'visible':True,'pointSize':2.,'colorMode':'flat',
                                     'flatColor':'#36e5ffff','decayTime':0},
         PREFIX+'floor_robot': {'visible':True},

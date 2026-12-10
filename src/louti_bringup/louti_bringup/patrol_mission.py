@@ -23,11 +23,21 @@ from .patrol_map import PatrolMap
 from .patrol_mission_core import ACTIVE, CommandFeedback, Goal, Mission, angle, path_distance
 
 
-def plan_saved_route(map_object, start, goals):
+def plan_saved_route(map_object, start, goals, goal_offset=0):
     """Pure worker task; ROS heartbeats continue while the saved graph is searched."""
     points, goal_indices = [np.asarray(start, dtype=float).copy()], []
-    for goal in goals:
-        leg = np.asarray(map_object.plan(points[-1], [goal.position]), dtype=float)
+    for leg_index, goal in enumerate(goals):
+        leg_start = points[-1].copy()
+        try:
+            leg = np.asarray(map_object.plan(leg_start, [goal.position]), dtype=float)
+        except ValueError as exc:
+            def coordinate(value):
+                return '('+', '.join(f'{float(part):.3f}' for part in value)+')'
+            origin = '机器人起点' if leg_index == 0 else '上一目标点'
+            raise ValueError(
+                f'第 {goal_offset+leg_index+1} 个目标规划失败：{origin} '
+                f'{coordinate(leg_start)} → {goal.floor_id} 目标 '
+                f'{coordinate(goal.position)}（louti_map，米）；{exc}') from exc
         if leg.ndim != 2 or leg.shape[1] != 3 or len(leg) == 0 or not np.isfinite(leg).all():
             raise ValueError('全局规划未产生有效三维路径')
         for point in leg:
@@ -370,7 +380,7 @@ def main(args=None):
                 start = (alignment @ self.pose)[:3, 3]
                 self.plan_context = (self.session, alignment, generation)
                 self.plan_future = self.plan_worker.submit(plan_saved_route, self.map, start,
-                                                           tuple(self.mission.goals[index:]))
+                                                           tuple(self.mission.goals[index:]), index)
                 return
             if not self.plan_future.done():
                 return
@@ -395,6 +405,8 @@ def main(args=None):
                 route_file = directory/(str(uuid4())+'.yaml')
                 route_file.write_text(yaml.safe_dump({'schema': 1, 'frame': 'louti_world',
                     'session_id': self.session, 'map_id': self.map.map_id,
+                    'footprint_radius_m': self.map.footprint_radius_m,
+                    'obstacle_inflation_m': self.map.obstacle_inflation_m,
                     'body_waypoints': route_world.tolist()}))
                 log_dir = self.runtime/'logs'
                 log_dir.mkdir(parents=True, exist_ok=True)

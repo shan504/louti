@@ -231,21 +231,21 @@ class OperatorSummaryTests(unittest.TestCase):
     def test_outside_walkable_rejection_keeps_measured_nearest_cell_details(self):
         detail = '二楼：点击 (1.2,3.4)；最近可选位置 (0.2,0.3)，距离 3.26 米，超过 0.35 米范围。'
         message = display.operator_error_text('Target is outside observed, footprint-supported free floor; choose a visible free cell\n' + detail)
-        self.assertIn('请点绿色区域', message)
+        self.assertIn('请点浅色可通行区域', message)
         self.assertIn(detail, message)
         self.assertNotIn('Target is outside', message)
 
-    def test_queue_explains_actual_green_cell_count_bounds_and_empty_floor(self):
+    def test_queue_explains_actual_floor_cell_count_bounds_and_empty_floor(self):
         self.ui.update('mission', {'phase': 'idle', 'goals': []}, 10.)
         self.ui.update('floor_view', {'walkable_count': 2, 'xy_bounds': [.2,1.,.3,2.], 'error': None}, 10.)
         _, queue, _ = self.ui.texts(10.2)
-        self.assertIn('一楼可选绿色格：2 个', queue)
+        self.assertIn('一楼可通行地面单元：2 个', queue)
         self.assertIn('X 0.20～1.00', queue)
         self.assertIn('灰色点云仅供观察', queue)
         self.selection.select('floor_2', 1_200_000_000)
         self.ui.update('floor_view', {'walkable_count': 0, 'xy_bounds': None, 'error': '这一层没有可选地面'}, 10.3)
         _, queue, _ = self.ui.texts(10.4)
-        self.assertIn('二楼可选绿色格：0 个', queue)
+        self.assertIn('二楼可通行地面单元：0 个', queue)
         self.assertIn('这一层没有可选地面', queue)
         self.assertNotIn('X 0.20～1.00', queue)
 

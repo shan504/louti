@@ -26,7 +26,7 @@ def operator_error_text(error):
     if text.startswith(outside):
         # Keep map-supplied nearest-cell coordinates/distance when present.
         details = text[len(outside):].strip().strip(';：:')
-        return '这里不在已验证的可选地面内，请点绿色区域；未添加目标。' + (' ' + details if details else '')
+        return '这里不在已验证的可选地面内，请点浅色可通行区域；未添加目标。' + (' ' + details if details else '')
     translations = (
         ('Click in the floor navigation panel', '请在右侧“楼层地图”窗口发布点位，不要在整栋楼视图中发布。'),
         ('Floor changed after this click', '楼层已切换，这次旧点击未添加；等当前楼层显示后重新点选。'),
@@ -54,7 +54,7 @@ class OperatorSummary:
         self.selection = selection
         self.streams = {}
         self.received = {}
-        self.feedback = '等待定位状态；定位通过后，在右侧所选楼层的绿色区域添加巡检点。'
+        self.feedback = '等待定位状态；定位通过后，在右侧所选楼层的可通行地面添加巡检点。'
         self.feedback_number = 0
         self.command_sequence = -1
         self.seed_sequence = -1
@@ -129,14 +129,14 @@ class OperatorSummary:
         floor_view = self.streams.get('floor_view')
         if isinstance(floor_view, dict):
             count = int(floor_view.get('walkable_count', 0))
-            queue.append('%s可选绿色格：%d 个' % (selected, count))
+            queue.append('%s可通行地面单元：%d 个' % (selected, count))
             bounds = floor_view.get('xy_bounds')
             if bounds is not None and count:
                 queue.append('范围：X %.2f～%.2f / Y %.2f～%.2f m' % tuple(bounds))
             if floor_view.get('error'):
                 queue.append('**%s**' % floor_view['error'])
             else:
-                queue.append('请点绿色区域；灰色点云仅供观察。')
+                queue.append('请点浅色可通行区域；灰色点云仅供观察。')
         if not goals:
             queue.append('右侧地图选择“2D 位姿”，点位置并拖动朝向。')
             queue.append('添加成功后，这里和地图上会同时出现编号。')
@@ -301,7 +301,7 @@ def main(args=None):
             self.ui = OperatorSummary(self.selection)
             self.operator_clock = OperatorClock(lambda: self.get_clock().now().nanoseconds)
             self.operator_clock.start_server(host='0.0.0.0', port=options.clock_port)
-            self.reason, self.last_goal = '等待地图定位；请选择目标楼层，在绿色区域添加巡检点。', None
+            self.reason, self.last_goal = '等待地图定位；请选择目标楼层，在可通行地面添加巡检点。', None
             self.error_detail = None
             self.last_seed_ns = self.last_goal_ns = 0
             self.mission_goals = []
