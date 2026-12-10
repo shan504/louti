@@ -8,22 +8,33 @@ owned() {
   [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$1")" == shan504/louti ]] \
     || die "$1 does not belong to this indoor project."
 }
-[[ $# -ge 1 ]] || die 'Usage: replay.sh start|restart MAP [--detach] [--supervised-no-collision] | run | pause | cancel | logs | status | stop'
+[[ $# -ge 1 ]] || die 'Usage: replay.sh start|restart MAP [--route NAME] [--detach] [--supervised-no-collision] | run | pause | cancel | logs | status | stop'
 action="$1"; shift
 docker info >/dev/null 2>&1 || die 'Docker access denied. Run sudo -v and export the indoor runtime/bin on PATH.'
 export LOUTI_EXECUTION_MODE=replay
 case "$action" in
   start|restart)
-    [[ $# -ge 1 && $# -le 3 ]] || die 'Use start/restart MAP_NAME [--detach] [--supervised-no-collision].'
+    [[ $# -ge 1 && $# -le 5 ]] || die 'Use start/restart MAP_NAME [--route NAME] [--detach] [--supervised-no-collision].'
     map_name="$1"
     shift
     [[ "$map_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Invalid indoor map name.'
+    if docker inspect louti-teach >/dev/null 2>&1; then
+      die 'Finish teaching first; no recording or odometry process was stopped.'
+    fi
     launch_args=("$map_name")
     detached=false
     # This mode is explicit for this invocation, never inherited accidentally.
     export LOUTI_REPLAY_COLLISION_MODE=checked
-    for option in "$@"; do
+    export LOUTI_REPLAY_ROUTE=''
+    inspect_args=()
+    while [[ $# -gt 0 ]]; do
+      option="$1"; shift
       case "$option" in
+        --route)
+          [[ $# -gt 0 && -z "$LOUTI_REPLAY_ROUTE" && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Use --route NAME once.'
+          export LOUTI_REPLAY_ROUTE="$1"; shift
+          [[ -s "$root/runtime/patrol/taught/$LOUTI_REPLAY_ROUTE.json" ]] || die 'Named route is missing; old survey will not be used.'
+          inspect_args=(--route "/project-code/runtime/patrol/taught/$LOUTI_REPLAY_ROUTE.json") ;;
         --detach)
           [[ "$detached" == false ]] || die 'Duplicate --detach.'
           detached=true; launch_args+=(--detach) ;;
@@ -46,7 +57,7 @@ case "$action" in
       --mount "type=bind,src=$root,dst=/project-code,readonly" \
       --mount "type=bind,src=$map,dst=/patrol-map,readonly" \
       --entrypoint /bin/bash louti:patrol /project-code/docker/elevator-entrypoint.sh \
-      python3 /project-code/scripts/inspect_replay.py /patrol-map
+      python3 /project-code/scripts/inspect_replay.py /patrol-map "${inspect_args[@]}"
     switch=false
     if docker inspect louti-patrol >/dev/null 2>&1; then
       owned louti-patrol
@@ -56,6 +67,9 @@ case "$action" in
       existing_collision="$(docker inspect -f '{{index .Config.Labels "io.louti.collision"}}' louti-patrol)"
       [[ -n "$existing_collision" && "$existing_collision" != '<no value>' ]] || existing_collision=checked
       [[ "$existing_collision" == "$LOUTI_REPLAY_COLLISION_MODE" ]] || switch=true
+      existing_route="$(docker inspect -f '{{index .Config.Labels "io.louti.route"}}' louti-patrol)"
+      [[ "$existing_route" != '<no value>' ]] || existing_route=''
+      [[ "$existing_route" == "$LOUTI_REPLAY_ROUTE" ]] || switch=true
     fi
     if docker inspect louti-indoor >/dev/null 2>&1; then
       owned louti-indoor

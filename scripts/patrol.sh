@@ -7,11 +7,15 @@ container=louti-patrol
 image=louti:patrol
 execution_mode="${LOUTI_EXECUTION_MODE:-patrol}"
 collision_mode="${LOUTI_REPLAY_COLLISION_MODE:-checked}"
+replay_route="${LOUTI_REPLAY_ROUTE:-}"
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Use a short map name with letters, digits, _ or -.'; }
 [[ "$execution_mode" == patrol || "$execution_mode" == replay ]] || die 'Invalid indoor execution mode.'
 [[ "$collision_mode" == checked || "$collision_mode" == supervised ]] || die 'Invalid replay collision mode.'
 [[ "$execution_mode" == replay || "$collision_mode" == checked ]] || die 'Supervised collision mode is replay-only.'
+if [[ -n "$replay_route" ]]; then
+  [[ "$execution_mode" == replay && "$replay_route" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die 'Named routes are replay-only.'
+fi
 owned() {
   [[ "$(docker inspect -f '{{index .Config.Labels "io.louti.project"}}' "$1")" == shan504/louti ]] \
     || die "$1 is not owned by the indoor project."
@@ -132,6 +136,9 @@ case "$action" in
         running_collision="$(docker inspect -f '{{index .Config.Labels "io.louti.collision"}}' "$container")"
         [[ -n "$running_collision" && "$running_collision" != '<no value>' ]] || running_collision=checked
         [[ "$running_collision" == "$collision_mode" ]] || die 'Collision mode differs; use scripts/replay.sh restart with the requested mode.'
+        running_route="$(docker inspect -f '{{index .Config.Labels "io.louti.route"}}' "$container")"
+        [[ "$running_route" != '<no value>' ]] || running_route=''
+        [[ "$running_route" == "$replay_route" ]] || die 'Named route differs; use scripts/replay.sh restart MAP --route NAME.'
         printf '%s\n' '巡检已在运行，保留当前定位和全部点位。'
         flock -u 8
         exec 8>&-
@@ -176,12 +183,14 @@ PY
       --label io.louti.component=patrol --label "io.louti.map=$1" \
       --label "io.louti.execution=$execution_mode" \
       --label "io.louti.collision=$collision_mode" \
+      --label "io.louti.route=$replay_route" \
       --init --network host --ipc host --cap-drop=ALL --security-opt=no-new-privileges \
       --user "$(id -u):$(id -g)" --stop-signal SIGINT \
       --log-opt max-size=20m --log-opt max-file=3 \
       -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
       -e "LOUTI_EXECUTION_MODE=$execution_mode" \
       -e "LOUTI_REPLAY_COLLISION_MODE=$collision_mode" \
+      -e "LOUTI_REPLAY_ROUTE=$replay_route" \
       -e HOME=/runtime/patrol/home -e ROS_HOME=/runtime/patrol/ros -e ROS_LOG_DIR=/runtime/patrol/logs \
       "${args[@]}" \
       --mount "type=bind,src=$root,dst=/project-code,readonly" \

@@ -22,7 +22,7 @@ from .sensor_timing import sensor_timing, odometry_problem
 from .geometry import transform, matrix_quaternion
 from .patrol_map import PatrolMap
 from .patrol_mission_core import ACTIVE, CommandFeedback, Goal, Mission, angle, path_distance
-from .survey_replay import extract_survey_replay
+from .taught_route import load_replay_route
 
 
 def prepare_saved_replay(replay, start_map, corridor):
@@ -98,7 +98,9 @@ def main(args=None):
             self.queue_directory.mkdir(parents=True, exist_ok=True)
             self.mission = Mission(self.map.map_id, corridor=self.cfg['corridor_radius_m'],
                                    max_yaw=self.cfg['max_yaw'], continuous=self.execution_mode == 'replay')
-            self.replay = extract_survey_replay(self.map) if self.execution_mode == 'replay' else None
+            taught_name = os.environ.get('LOUTI_REPLAY_ROUTE', '')
+            taught_path = self.runtime/'taught'/(taught_name+'.json') if taught_name else None
+            self.replay = load_replay_route(self.map, taught_path) if self.execution_mode == 'replay' else None
             if self.replay is not None:
                 final = self.replay.points[-1]
                 floor = min(self.map.floors, key=lambda value: abs(value['body_z']-final[2]))
@@ -106,6 +108,8 @@ def main(args=None):
                                                      yaw=self.replay.final_yaw))
                 self.mission.reason = (f'已加载 {self.replay.length_m:.1f} 米连续复走路线；'
                     f'已合并 {self.replay.small_backtracks_removed} 处局部短折返；确认位于原起点后点击开始')
+                if taught_name:
+                    self.mission.reason = f'新轨迹 {taught_name}｜'+self.mission.reason
             self.session = None
             self.pose = self.alignment = None
             self.pose_rx = self.alignment_rx = -math.inf

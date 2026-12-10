@@ -39,7 +39,7 @@ if args[0]=='inspect':
   row=containers[name]
   if template=='{{.State.Running}}': print(str(row.get('running',True)).lower())
   else:
-   for field in ('project','execution','map','backend','profile','collision'):
+   for field in ('project','execution','map','backend','profile','collision','route'):
     if 'io.louti.'+field in template:
      print(row.get(field,'')); break
 elif args[0]=='run':
@@ -56,6 +56,7 @@ with open(os.environ['CALL_LOG'],'a') as stream:
  stream.write(json.dumps({'tool':'patrol','args':sys.argv[1:],
   'execution':os.environ.get('LOUTI_EXECUTION_MODE'),
   'collision':os.environ.get('LOUTI_REPLAY_COLLISION_MODE'),
+  'route':os.environ.get('LOUTI_REPLAY_ROUTE'),
   'profile':os.environ.get('LOUTI_RUNTIME_PROFILE')})+'\\n')
 if sys.argv[1:] == ['shutdown'] and os.environ.get('SHUTDOWN_FAIL') == '1':
  sys.exit(17)
@@ -242,6 +243,69 @@ PY
         self.assertIn('PYTHONDONTWRITEBYTECODE=1', run)
         self.assertIn('/project-code/scripts/inspect_replay.py', run)
         self.assert_no_motion(calls)
+
+    def test_named_route_is_validated_and_passed_to_new_mission(self):
+        self.create_map()
+        folder = self.root/'runtime/patrol/taught'
+        folder.mkdir(parents=True)
+        (folder/'new_stairs.json').write_text('{}')
+        containers = {'louti-patrol': self.owned(execution='replay', map='saved_map', route='old_stairs')}
+        result, calls = self.command('start', 'saved_map', '--route', 'new_stairs', '--detach', containers=containers)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        validation = next(row['args'] for row in calls if row['args'][0] == 'run')
+        self.assertEqual(validation[-2:], ['--route', '/project-code/runtime/patrol/taught/new_stairs.json'])
+        actions = [row for row in calls if row['tool'] == 'patrol']
+        self.assertEqual([row['args'] for row in actions], [['shutdown'], ['start','saved_map','--detach']])
+        self.assertTrue(all(row['route'] == 'new_stairs' for row in actions))
+
+    def test_missing_named_route_or_active_teaching_never_stops_current_session(self):
+        self.create_map()
+        for args, containers in [(('--route','missing'), {}), (('--route','../bad'), {}),
+                ((), {'louti-teach': self.owned()})]:
+            result, calls = self.command('restart', 'saved_map', *args, containers=containers)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any(row['tool'] == 'patrol' for row in calls))
+
+    def test_teaching_launches_only_localizer_and_recorder_after_stopping_mission(self):
+        originals = self.create_map()
+        shutil.copy2(ROOT/'scripts/teach.sh', self.root/'scripts/teach.sh')
+        (self.root/'scripts/elevator.sh').write_text('''#!/usr/bin/env bash
+python3 - "$@" <<'PY'
+import json,os,sys
+with open(os.environ['CALL_LOG'],'a') as stream:
+ stream.write(json.dumps({'tool':'elevator','args':sys.argv[1:],
+ 'profile':os.environ.get('LOUTI_RUNTIME_PROFILE')})+'\\n')
+PY
+''')
+        result = subprocess.run(['bash', str(self.root/'scripts/teach.sh'), 'saved_map', 'new_stairs'],
+            env=self.env, text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([r['args'] for r in calls if r['tool']=='patrol'], [['shutdown']])
+        self.assertEqual([r['profile'] for r in calls if r['tool']=='elevator'], ['replay'])
+        runs = [r['args'] for r in calls if r['tool']=='docker' and r['args'][0]=='run']
+        self.assertEqual(len(runs), 2)
+        self.assertIn('none', runs[0])
+        self.assertIn('/project-code/scripts/teach_route.py', runs[1])
+        self.assertIn('/runtime/patrol/taught/new_stairs.json', runs[1])
+        self.assertIn('/runtime/navigation.lock', runs[1])
+        for call in calls:
+            self.assertNotIn('build', call['args'])
+            self.assertNotIn('arm', call['args'])
+            self.assertNotIn('ros2', call['args'])
+        self.assert_preserved(originals)
+
+    def test_teaching_existing_name_is_rejected_before_stopping_anything(self):
+        self.create_map()
+        shutil.copy2(ROOT/'scripts/teach.sh', self.root/'scripts/teach.sh')
+        folder = self.root/'runtime/patrol/taught'
+        folder.mkdir(parents=True)
+        (folder/'old.json').write_text('saved route')
+        result = subprocess.run(['bash', str(self.root/'scripts/teach.sh'), 'saved_map', 'old'],
+            env=self.env, text=True, capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.log.exists())
+        self.assertEqual((folder/'old.json').read_text(), 'saved route')
 
     def create_valid_archive(self):
         directory = self.root/'map'

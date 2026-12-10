@@ -699,6 +699,9 @@ def main(args=None):
             self.status_pub.publish(String(data=json.dumps({
                 'valid': valid, **feedback, 'map_id': archive.map_id,
                 'session_id': self.tracker.session, 'locked': self.tracker.locked,
+                # Same-message transform and validity for read-only teaching;
+                # separate ROS status/TF topics need not arrive in lockstep.
+                'map_from_world': self.tracker.matrix.tolist() if self.tracker.matrix is not None else None,
                 'alignment_generation': self.tracker.generation, 'seed_floor': self.selected_floor,
                 'generation': self.tracker.generation,
                 'cloud_age_sec': finite(cloud_age), 'odom_age_sec': finite(odom_age),

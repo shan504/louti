@@ -4,18 +4,21 @@ import argparse
 from pathlib import Path
 
 from louti_bringup.patrol_map import PatrolMap
-from louti_bringup.survey_replay import extract_survey_replay
+from louti_bringup.taught_route import load_replay_route
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('map_directory', type=Path)
+    parser.add_argument('--route', type=Path)
     args = parser.parse_args()
     # Mission startup uses PatrolMap too. Validate its schema, all arrays,
     # indices and identity *before* replay.sh stops the existing live session.
     # This loads existing graph data only; extraction does not search or snap it.
     saved = PatrolMap(args.map_directory)
-    replay = extract_survey_replay(saved)
+    replay = load_replay_route(saved, args.route)
+    if args.route:
+        print(f'本次复走使用新录轨迹：{args.route.name}；保存地图不变。', flush=True)
     print(f'已生成连续复走路线：{replay.length_m:.2f} 米，{len(replay.points)} 个连续路径采样。', flush=True)
     print(f'局部短折返已合并：{replay.small_backtracks_removed} 处；'
           f'整理前 {replay.length_before_cleanup_m:.2f} 米 → 执行 {replay.length_m:.2f} 米。', flush=True)
