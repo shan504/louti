@@ -179,7 +179,7 @@ def main():
             route.write_text(yaml.safe_dump({'schema': 1, 'frame': 'louti_world',
                 'session_id': probe.session, 'map_id': 'synthetic-replay-map',
                 'footprint_radius_m': .22, 'obstacle_inflation_m': .02,
-                'body_waypoints': [[round(x, 3), 0., .4] for x in np.linspace(0., .6, 7)]}))
+                'body_waypoints': [[round(float(x), 3), 0., .4] for x in np.linspace(0., .6, 7)]}))
             log = directory / (name+'.log')
             paths.append(log)
             stream = log.open('w')

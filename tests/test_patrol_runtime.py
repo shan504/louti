@@ -26,6 +26,13 @@ class PatrolRuntimeTests(unittest.TestCase):
 import fcntl,json,os,sys
 args=sys.argv[1:]
 with open(os.environ['CALL_LOG'],'a') as f: f.write(json.dumps(args)+'\\n')
+if os.environ.get('REQUIRE_LOGIN_SESSION') and args[0] in ('logs','exec'):
+ if os.getsid(0) != int(os.environ['REQUIRE_LOGIN_SESSION']):
+  print('sudo: a terminal is required to read the password',file=sys.stderr); sys.exit(77)
+ if os.getpgrp() != os.getpid():
+  print('log reader needs a separate cleanup process group',file=sys.stderr); sys.exit(78)
+if os.environ.get('FAIL_LOG_READERS') and args[0] in ('logs','exec'):
+ print('sudo: a terminal is required to read the password',file=sys.stderr); sys.exit(1)
 if args[0]=='inspect' and '-f' in args:
  template=args[args.index('-f')+1]
  if '|' in template: print(os.environ.get('OWNER','shan504/louti')+'|'+os.environ.get('RUNNING','true'))
@@ -148,6 +155,20 @@ elif args[0]=='logs':
         self.assertIn('Ctrl+C 只退出日志', result.stdout)
         for name in ('louti-indoor', 'louti-patrol'):
             self.assertIn(['logs', '--tail', '25', '--follow', name], calls)
+        self.assert_readonly_calls(calls)
+
+    def test_log_readers_share_login_session_but_own_cleanup_process_groups(self):
+        result, calls = self.run_command('logs', REQUIRE_LOGIN_SESSION=str(os.getsid(0)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[运行状态] 任务运行状态：等待开始', result.stdout)
+        self.assertNotIn('sudo: a terminal', result.stdout)
+        self.assert_readonly_calls(calls)
+
+    def test_failed_log_readers_return_failure_instead_of_success(self):
+        result, calls = self.run_command('logs', FAIL_LOG_READERS='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('日志连接失败', result.stderr)
+        self.assertIn('sudo: a terminal', result.stdout)
         self.assert_readonly_calls(calls)
 
     def test_console_has_no_ros_publishers_clients_or_mutating_subprocess(self):

@@ -45,11 +45,14 @@ def main():
     if not rows:
         raise RuntimeError('没有室内运行进程；启动未完成')
     print('实时运行日志：定位、复走、运动门控与原始报错会直接显示。Ctrl+C 只退出日志，不会停车。', flush=True)
-    selector, children, buffers = selectors.DefaultSelector(), [], {}
+    selector, children, buffers, failures = selectors.DefaultSelector(), [], {}, []
     try:
         for label, command in rows:
             child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
+                                     preexec_fn=os.setpgrp)
+            # Keep the SSH login session/controlling terminal: sudo's cached
+            # authorization is tied to it. A separate process group still lets
+            # cleanup stop only these log readers, never the login shell.
             children.append(child)
             selector.register(child.stdout, selectors.EVENT_READ, (label, child))
             buffers[child.stdout] = b''
@@ -63,7 +66,10 @@ def main():
                 else:
                     lines = [buffers.pop(key.fileobj)]
                     selector.unregister(key.fileobj)
-                    print(f'[{label}] 日志流已结束，进程退出码={child.wait(timeout=3)}', flush=True)
+                    code = child.wait(timeout=3)
+                    if code:
+                        failures.append(f'{label}（退出码 {code}）')
+                    print(f'[{label}] 日志流已结束，进程退出码={code}', flush=True)
                 for line in lines:
                     text = line.decode('utf-8', errors='replace').rstrip()
                     if text and visible(label, text):
@@ -84,6 +90,8 @@ def main():
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=2)
+    if failures:
+        raise RuntimeError('日志连接失败：'+'、'.join(failures))
 
 
 if __name__ == '__main__':
