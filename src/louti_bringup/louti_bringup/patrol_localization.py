@@ -26,6 +26,15 @@ MAP_FRAME = 'louti_map'
 WORLD_FRAME = 'louti_world'
 
 
+def tracking_correction_limits(profile='patrol'):
+    """One bounded correction budget shared by matching and locked replay."""
+    if profile == 'replay':
+        return .30, math.radians(10)
+    if profile == 'patrol':
+        return .20, math.radians(6)
+    raise ValueError('Unknown localization runtime profile')
+
+
 def operator_reason(reason, *, tracking=False):
     """Keep acceptance logic unchanged while making operator failures actionable."""
     if tracking:
@@ -154,6 +163,10 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         phase, reason = 'registration_rejected', operator_reason(detail, tracking=tracker.matrix is not None)
         if last_match is not None and not last_match.accepted:
             reason += match_failure_summary(last_match)
+        if detail == 'Frozen map alignment no longer agrees with current scan' and tracker.alignment_audit:
+            audit = tracker.alignment_audit
+            reason += (f" 实际修正 {audit['translation_m']:.3f} m / {audit['rotation_deg']:.1f}°；"
+                       f"允许 {audit['translation_limit_m']:.3f} m / {audit['rotation_limit_deg']:.1f}°。")
         if registration_running:
             reason += ' 正在重试匹配。'
     elif len(tracker.confirmations):
@@ -186,6 +199,7 @@ def operator_feedback(tracker, receipt, now, *, valid, body_present, live_valid,
         'registration_audit_stale': audit_stale,
         'last_match_accepted': bool(last_match.accepted) if last_match else None,
         'last_match_reason_detail': last_match.reason if last_match else None,
+        'alignment_audit': tracker.alignment_audit,
         'initial_pose_mode': initial_pose_mode, 'initial_pose_source': initial_pose_source,
     }
 
@@ -373,7 +387,8 @@ class ICPMatcher:
     is correctly aligned. The existing <=600k voxel index is already in memory.
     Query it directly and admit correspondences only inside the local region.
     """
-    def __init__(self, points, *, max_source=6000):
+    def __init__(self, points, *, max_source=6000, runtime_profile='patrol'):
+        self.tracking_limits = tracking_correction_limits(runtime_profile)
         self.points = bounded_voxels(points, .10, 600000)
         if len(self.points) < 150:
             raise ValueError('Saved map has too few finite localization points')
@@ -445,7 +460,8 @@ class ICPMatcher:
             result.correction_m, result.correction_rad = moved, angle
             if result.fitness < .55 or result.correspondences < 150 or result.rmse > .10:
                 raise ValueError('Registration overlap or residual failed quality limits')
-            if moved > (.20 if tracking else .85) or angle > math.radians(6 if tracking else 20):
+            position_limit, rotation_limit = self.tracking_limits if tracking else (.85, math.radians(20))
+            if moved > position_limit or angle > rotation_limit:
                 raise ValueError('Registration correction exceeds seeded pose limits')
             # Compute point-to-plane information only as an observability test.
             # P2P covariance alone incorrectly appears confident on a flat wall.
@@ -493,11 +509,23 @@ class AlignmentTracker:
     reason: str = 'Select a floor and set the initial robot pose'
     accepted_at: float = -math.inf
     confirmations: deque = field(default_factory=lambda: deque(maxlen=3))
+    runtime_profile: str = 'patrol'
+    alignment_audit: dict | None = None
+
+    def __post_init__(self):
+        tracking_correction_limits(self.runtime_profile)
+
+    @property
+    def locked_limits(self):
+        if self.runtime_profile == 'replay':
+            return tracking_correction_limits(self.runtime_profile)
+        return .10, math.radians(3)
 
     def set_session(self, value):
         if value != self.session:
             self.session = value
             self.seed = self.matrix = None
+            self.alignment_audit = None
             self.valid = False
             self.generation += 1
             self.confirmations.clear()
@@ -507,12 +535,14 @@ class AlignmentTracker:
         if self.locked:
             raise ValueError('Stop the mission before changing initial pose')
         self.seed, self.matrix = checked_transform(value), None
+        self.alignment_audit = None
         self.valid, self.accepted_at = False, -math.inf
         self.confirmations.clear()
         self.generation += 1
         self.reason = 'Confirming the selected floor and initial pose with three scans'
 
     def accept(self, result, now, body_position):
+        self.alignment_audit = None
         if not result.accepted:
             self.valid = False
             self.confirmations.clear()
@@ -523,7 +553,10 @@ class AlignmentTracker:
             return False
         if self.matrix is not None and self.locked:
             distance, angle = transform_difference(self.matrix, result.matrix, body_position)
-            if distance > .10 or angle > math.radians(3):
+            position_limit, rotation_limit = self.locked_limits
+            self.alignment_audit = dict(translation_m=float(distance), rotation_deg=math.degrees(angle),
+                translation_limit_m=position_limit, rotation_limit_deg=math.degrees(rotation_limit))
+            if distance > position_limit or angle > rotation_limit:
                 self.valid = False
                 self.reason = 'Frozen map alignment no longer agrees with current scan'
                 self.confirmations.clear()
@@ -623,8 +656,11 @@ def main(args=None):
     class Localizer(Node):
         def __init__(self):
             super().__init__('louti_patrol_localizer')
-            self.tracker = AlignmentTracker()
-            self.matcher = ICPMatcher(archive.cloud)
+            self.tracker = AlignmentTracker(runtime_profile=options.runtime_profile)
+            self.matcher = ICPMatcher(archive.cloud, runtime_profile=options.runtime_profile)
+            position_limit, rotation_limit = self.tracker.locked_limits
+            self.get_logger().info(f'MAP_ALIGNMENT_LIMIT: {options.runtime_profile} 锁定地图复核范围 '
+                f'{position_limit:.2f} m / {math.degrees(rotation_limit):.1f}°；匹配质量检查仍启用。')
             self.get_logger().info('MAP_ICP_TARGET: 使用完整体素地图索引的 16 m 局部对应点，'
                 f'不再抽稀至 45000 点；索引 {len(self.matcher.points)} 点；RMSE 门限 0.100 m。')
             self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bounded_map_icp')
@@ -740,7 +776,18 @@ def main(args=None):
                         self.latest_match = result
                         if now-submitted > 1.5:
                             result.accepted, result.reason = False, 'Registration result arrived too late'
+                        was_valid = self.tracker.valid
                         self.tracker.accept(result, now, body[:3, 3])
+                        if was_valid and not self.tracker.valid:
+                            def measurement(value):
+                                return float(value) if math.isfinite(value) else None
+                            self.get_logger().warning('MAP_ALIGNMENT_REJECT '+json.dumps({
+                                'reason': self.tracker.reason, 'match_accepted': result.accepted,
+                                'fitness': measurement(result.fitness), 'rmse_m': measurement(result.rmse),
+                                'correction_m': measurement(result.correction_m),
+                                'correction_deg': measurement(math.degrees(result.correction_rad)),
+                                'alignment_audit': self.tracker.alignment_audit,
+                            }, ensure_ascii=False, allow_nan=False))
                 except Exception as exc:
                     self.tracker.valid = False
                     self.tracker.reason = 'Registration failed: '+str(exc)

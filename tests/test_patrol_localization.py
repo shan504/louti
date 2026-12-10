@@ -184,6 +184,71 @@ class PatrolLocalizationTests(unittest.TestCase):
         self.assertIsNone(tracker.seed)
         self.assertFalse(tracker.valid)
 
+    def test_replay_accepts_quality_checked_correction_without_stricter_locked_gate(self):
+        body = np.array([1., 12., 1.4])
+        radians = np.deg2rad(8.)
+        changed = transform([0., 0., 0.], [0., 0., np.sin(radians/2), np.cos(radians/2)])
+        # Measure the correction at the robot, not at the distant world origin.
+        changed[:3, 3] = body-changed[:3, :3] @ body + [.25, 0., 0.]
+        for profile, expected in (('patrol', False), ('replay', True)):
+            tracker = AlignmentTracker(runtime_profile=profile)
+            tracker.set_session('live-a'); tracker.set_seed(np.eye(4))
+            for t in (1., 1.5, 2.):
+                tracker.accept(Match(True, np.eye(4), 'accepted'), t, body)
+            frozen, generation = tracker.matrix.copy(), tracker.generation
+            tracker.locked = True
+            for t in (2.5, 3., 3.5):
+                self.assertEqual(tracker.accept(Match(True, changed, 'accepted'), t, body), expected)
+                np.testing.assert_array_equal(tracker.matrix, frozen)
+                self.assertEqual(tracker.generation, generation)
+            self.assertAlmostEqual(tracker.alignment_audit['translation_m'], .25)
+            self.assertAlmostEqual(tracker.alignment_audit['rotation_deg'], 8.)
+
+    def test_replay_icp_tracking_budget_accepts_observable_quarter_meter_correction(self):
+        points = room()
+        guess = np.eye(4); guess[2, 3] = .25
+        matcher = ICPMatcher(points, runtime_profile='replay')
+        result = matcher.align(points, guess, np.eye(4), tracking=True, deadline_sec=3.)
+        self.assertTrue(result.accepted, result.reason)
+        self.assertAlmostEqual(result.correction_m, .25)
+        self.assertLess(result.rmse, .01)
+        self.assertGreater(result.condition_ratio, 1e-5)
+        self.assertLess(result.position_std_m, .08)
+
+    def test_replay_audit_stays_bounded_and_reports_measured_rejection(self):
+        for shift, degrees in ((.31, 0.), (0., 10.1), (0., 180.)):
+            tracker = AlignmentTracker(runtime_profile='replay')
+            tracker.set_session('live-a'); tracker.set_seed(np.eye(4))
+            for t in (1., 1.5, 2.):
+                tracker.accept(Match(True, np.eye(4), 'accepted'), t, [0.,0.,0.])
+            tracker.locked = True
+            radians = np.deg2rad(degrees)
+            changed = transform([shift, 0., 0.], [0.,0.,np.sin(radians/2),np.cos(radians/2)])
+            match = Match(True, changed, 'accepted')
+            self.assertFalse(tracker.accept(match, 2.5, [0.,0.,0.]))
+            self.assertEqual(tracker.accepted_at, 2.)
+            self.assertFalse(tracker.current(2.5, cloud_age=.1, odom_age=.05, live_valid=True))
+            status = operator_feedback(tracker, SeedReceipt(), 2.5, valid=False,
+                body_present=True, live_valid=True, cloud_age=.1, odom_age=.05,
+                registration_running=False, last_match=match)
+            self.assertIn(f'实际修正 {shift:.3f} m / {degrees:.1f}°', status['reason'])
+            self.assertIn('允许 0.300 m / 10.0°', status['reason'])
+            tracker.set_session('live-b')
+            self.assertIsNone(tracker.alignment_audit)
+
+    def test_replay_correction_budget_does_not_accept_bad_quality_or_stale_pose(self):
+        tracker = AlignmentTracker(runtime_profile='replay')
+        tracker.set_session('live-a'); tracker.set_seed(np.eye(4))
+        for t in (1., 1.5, 2.):
+            tracker.accept(Match(True, np.eye(4), 'accepted'), t, [0.,0.,0.])
+        tracker.locked = True
+        bad = Match(False, np.eye(4), 'Registration overlap or residual failed quality limits')
+        self.assertFalse(tracker.accept(bad, 2.5, [0.,0.,0.]))
+        self.assertFalse(tracker.current(2.5, cloud_age=.1, odom_age=.05, live_valid=True))
+        for t, expected in ((3., False), (3.5, False), (4., True)):
+            self.assertEqual(tracker.accept(Match(True, np.eye(4), 'accepted'), t, [0.,0.,0.]), expected)
+        self.assertFalse(tracker.current(4.1, cloud_age=.1, odom_age=.8, live_valid=True, odom_timeout=.7))
+
     def test_raw_header_reads_source_clock_without_decoding_array(self):
         for endian, prefix in (('<', b'\x00\x01\x00\x00'), ('>',b'\x00\x00\x00\x00')):
             name = b'louti_world\x00'
