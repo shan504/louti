@@ -685,7 +685,16 @@ def main(args=None):
                         if displacement > .03 or yaw_change > .05 or self.mission.index != previous_index:
                             self.last_progress_pose, self.last_progress_at = self.pose.copy(), now
                         elif now-self.last_progress_at > 30.:
-                            self.fail('30 秒没有有效前进或转向，已暂停，请检查路线与障碍')
+                            details = dict(follower=self.replay_status.get('command'),
+                                gate_input=self.gate_status.get('command_input'),
+                                api_sent=self.gate_status.get('api_sent_command'),
+                                api_age=self.gate_status.get('api_sent_age_sec'),
+                                sport_api=self.gate_status.get('api_response_id'),
+                                sport_code=self.gate_status.get('api_response_code'),
+                                sport_response_age=self.gate_status.get('api_response_age_sec'),
+                                tracking=self.replay_status.get('tracking'))
+                            self.fail('30 秒没有有效前进或转向，已暂停；停止前控制快照：'+
+                                      json.dumps(details, ensure_ascii=False))
                             command, enabled, disarm = (0., 0., 0.), False, True
                 if disarm:
                     self.request_disarm()

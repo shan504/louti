@@ -18,10 +18,11 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
-from unitree_api.msg import Request
+from unitree_api.msg import Request, Response
 
 from .safety import Limits, SafetyGate, fresh_header
 from .sport_ownership import SportOwnership, request_fingerprint
+from .motion_feedback import MotionFeedback
 
 
 class ControlGate(Node):
@@ -57,6 +58,10 @@ class ControlGate(Node):
                 raise ValueError(f"{name} must be explicit")
 
         self.api_pub = self.create_publisher(Request, "/api/sport/request", 10)
+        self.motion_feedback = MotionFeedback()
+        self.measured_speed = self.measured_speed_at = None
+        self.create_subscription(Response, '/api/sport/response', self.on_sport_response,
+                                 qos_profile_sensor_data)
         self.sport_ownership = SportOwnership(time.monotonic())
         # Best-effort requested QoS also matches native reliable publishers.
         # A bounded, deeper queue observes all API traffic without decoding any
@@ -108,6 +113,9 @@ class ControlGate(Node):
                  and abs(sum(v*v for v in (q.x, q.y, q.z, q.w)) - 1.0) < 0.02
                  and self.valid_header("odom", msg.header, self.gate.limits.odom_timeout))
         self.gate.update_sensor("odom", self.source_monotonic_stamp.get("odom", time.monotonic()), valid)
+        if valid:
+            self.measured_speed = math.hypot(t.linear.x, t.linear.y)
+            self.measured_speed_at = time.monotonic()
 
     def on_cloud(self, msg):
         fields = {f.name: f for f in msg.fields}
@@ -188,6 +196,13 @@ class ControlGate(Node):
         self.publish_status(time.monotonic())
         return response
 
+    def on_sport_response(self, msg):
+        identity = msg.header.identity
+        code = msg.header.status.code
+        if self.motion_feedback.response(identity.id, identity.api_id, code, time.monotonic()) and code != 0:
+            self.get_logger().warning(f'Go2 Sport 返回非零状态：api={identity.api_id}, code={code}',
+                                      throttle_duration_sec=2.)
+
     def publish_actuation(self, action):
         if action is None:
             return
@@ -205,6 +220,8 @@ class ControlGate(Node):
             raise ValueError("Unknown actuation")
         self.sport_ownership.remember_own(request_fingerprint(req), time.monotonic())
         self.api_pub.publish(req)
+        self.motion_feedback.sent(self.request_id, req.header.identity.api_id,
+                                  (action.vx, action.vy, action.yaw), time.monotonic())
 
     def publish_status(self, now):
         self.last_status = now
@@ -215,6 +232,11 @@ class ControlGate(Node):
             "ready_to_arm": not self.gate.armed and not block and not self.gate.pending_stops,
             "blocking": block, "pending_stops": self.gate.pending_stops,
             "sport_ownership": self.sport_ownership.status(),
+            "command_input": list(self.gate.command[2]) if self.gate.command else None,
+            "command_input_age_sec": now-self.gate.command[0] if self.gate.command else None,
+            "measured_speed_mps": self.measured_speed,
+            "measured_speed_age_sec": now-self.measured_speed_at if self.measured_speed_at is not None else None,
+            **self.motion_feedback.status(now),
         }, ensure_ascii=False)))
 
     def on_timer(self):

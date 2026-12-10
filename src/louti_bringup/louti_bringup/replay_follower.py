@@ -82,6 +82,7 @@ def main(args=None):
             self.processed_stamp, self.processed_rx, self.processed_at = 0., -math.inf, -math.inf
             self.cloud_error = '等待新鲜实时点云'
             self.last_submit, self.last_status = -math.inf, -math.inf
+            self.last_trace = -math.inf
             self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='louti-replay-cloud')
             self.command_pub = self.create_publisher(Twist, '/louti/patrol/scan_cmd', 10)
             self.status_pub = self.create_publisher(String, '/louti/replay/status', 10)
@@ -178,9 +179,13 @@ def main(args=None):
                              'source_cloud_age_sec': ros_now-self.processed_stamp if self.processed_stamp else None,
                              'obstacle_margin_m': core.radius-physical_radius,
                              'source_odom_age_sec': ros_now-self.pose_stamp if self.pose_stamp else None,
-                             'odom_timeout_sec': timing.odom, 'cloud_timeout_sec': timing.cloud}
+                             'odom_timeout_sec': timing.odom, 'cloud_timeout_sec': timing.cloud,
+                             'command': list(result.command), 'tracking': core.diagnostics}
                     self.status_pub.publish(String(data=json.dumps(state, ensure_ascii=False, allow_nan=False)))
                     self.last_status = now
+                    if core.started and now-self.last_trace >= 1.:
+                        self.get_logger().info('REPLAY_TRACE '+json.dumps(state, ensure_ascii=False, allow_nan=False))
+                        self.last_trace = now
             except Exception as exc:
                 core.fault = '回放处理异常，已停止：'+str(exc)
                 self.command_pub.publish(Twist())

@@ -65,6 +65,22 @@ class PatrolWatchTests(unittest.TestCase):
         self.assertFalse(calls & {'create_publisher','publish','create_client','call_async',
                                  'create_service','system','Popen','run'})
 
+    def test_replay_heartbeat_shows_computed_and_sent_speed_with_matching_reply(self):
+        state = watch.PatrolConsole()
+        state.update('mission', {'execution_mode':'replay', 'phase':'running'}, 10.)
+        state.update('replay', {'command':[.2,0.,.1]}, 10.)
+        state.update('gate', {'command_input':[.2,0.,.1], 'api_sent_command':[.15,0.,.1],
+            'api_sent_age_sec':.01, 'measured_speed_mps':0., 'measured_speed_age_sec':.02,
+            'api_response_id':1008, 'api_response_code':3100, 'api_response_age_sec':.01}, 10.)
+        line = state.heartbeat(10.1)
+        self.assertIn('跟随[vx=0.200', line)
+        self.assertIn('接口发布[vx=0.150', line)
+        self.assertIn('实测 0.000m/s', line)
+        self.assertIn('code=3100', line)
+        expired = state.heartbeat(13.)
+        self.assertNotIn('接口发布[vx=0.150', expired)
+        self.assertNotIn('code=3100', expired)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -143,7 +143,7 @@ def load_gate_without_ros():
         'rclpy.signals':('SignalHandlerOptions',),
         'geometry_msgs.msg':('Twist',), 'nav_msgs.msg':('Odometry',),
         'sensor_msgs.msg':('PointCloud2',), 'std_msgs.msg':('Bool','String'),
-        'std_srvs.srv':('SetBool',), 'unitree_api.msg':('Request',),
+        'std_srvs.srv':('SetBool',), 'unitree_api.msg':('Request','Response'),
     }.items():
         modules[package] = ModuleType(package)
         for name in names:

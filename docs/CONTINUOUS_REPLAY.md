@@ -33,6 +33,8 @@ bash scripts/replay.sh run
 bash scripts/replay.sh pause
 ```
 
+运行心跳同时显示“跟随器速度 → 门控输入 → Sport 接口实际发布速度”、里程计实测速度和本门控请求的匹配返回码。`armed` 只代表软件门控启用，发送请求也不等同于机器狗已经执行；没有新鲜返回时明确显示未知。跟随器每秒将位姿、目标、朝向误差与输出记录在 `runtime/patrol/logs/<本次路线 UUID>.log`。无进展停车时保存停止前控制快照，便于区分算法输出、接口拒绝和底盘未响应。
+
 结束全部室内进程用 `bash scripts/replay.sh stop`。需要清空当前实时扫描积压并重新初始化时，先把机器狗放回起点，再执行 `bash scripts/replay.sh restart indoor_stairs_nav2cm`。该命令不启用运动。
 
 ## 实现与边界

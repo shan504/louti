@@ -48,7 +48,7 @@ from nav_msgs.msg import Odometry  # noqa: E402
 from sensor_msgs.msg import PointCloud2, PointField  # noqa: E402
 from std_msgs.msg import Bool, String  # noqa: E402
 from std_srvs.srv import SetBool  # noqa: E402
-from unitree_api.msg import Request  # noqa: E402
+from unitree_api.msg import Request, Response  # noqa: E402
 from louti_bringup.control_gate import ControlGate  # noqa: E402
 
 
@@ -71,6 +71,7 @@ class FakeRobotAndInputs(Node):
         self.localization_pub = self.create_publisher(Bool, "/louti/localization_valid", 10)
         self.route_pub = self.create_publisher(Bool, "/louti/route_valid", 10)
         self.arm_client = self.create_client(SetBool, "/louti/arm")
+        self.response_pub = self.create_publisher(Response, '/api/sport/response', 10)
         self.create_timer(0.04, self.publish_inputs)
 
     def publish_inputs(self):
@@ -168,6 +169,20 @@ class RosGateSmoke(unittest.TestCase):
                 self.assertGreater(request.header.identity.id, 0)
             ids = [r.header.identity.id for r in self.fake.requests]
             self.assertEqual(ids, sorted(set(ids)), "Request identity must increase uniquely")
+            matched = moves[-1]
+            reply = Response()
+            reply.header.identity = matched.header.identity
+            reply.header.status.code = 3100  # Synthetic rejection; not a physical error diagnosis.
+            self.fake.response_pub.publish(reply)
+            self.spin_until(lambda: gate.motion_feedback.status(time.monotonic())['api_response_code'] == 3100,
+                            message='Own Sport response was not correlated into diagnostic status')
+            self.assertTrue(gate.gate.armed, 'Diagnostic response alone must not grant/revoke ownership')
+            self.assertGreater(gate.motion_feedback.sent_count, 0)
+            reply.header.identity.id = -1
+            reply.header.status.code = 0
+            self.fake.response_pub.publish(reply)
+            self.spin_for(.05)
+            self.assertEqual(gate.motion_feedback.status(time.monotonic())['api_response_code'], 3100)
 
             # Stall only odometry; command, point cloud and validity callbacks
             # remain active, so this specifically tests the odometry watchdog.

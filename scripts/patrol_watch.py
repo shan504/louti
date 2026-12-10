@@ -40,6 +40,15 @@ def payload(raw):
     return parsed if isinstance(parsed, dict) else {'reason': clean(raw)}
 
 
+def command_text(value):
+    try:
+        if len(value) != 3:
+            return '未知'
+        return f'vx={float(value[0]):.3f}, vy={float(value[1]):.3f}, wz={float(value[2]):.3f}'
+    except (TypeError, ValueError):
+        return '未知'
+
+
 class PatrolConsole:
     """Formats received status; freshness is never inferred from cached true."""
     def __init__(self, stale_after=2.):
@@ -163,7 +172,24 @@ class PatrolConsole:
         for key, label in (('mission','巡检'), ('map_status','地图定位'), ('lio_valid','里程计'), ('gate','门控')):
             age = self.age(key, now)
             ages.append(label+('无数据' if age is None else f'{age:.1f}s'))
-        return '心跳｜'+self.rows(now)['mission']+'｜'+self.blockers(now)+'｜接收年龄 '+', '.join(ages)
+        line = '心跳｜'+self.rows(now)['mission']+'｜'+self.blockers(now)+'｜接收年龄 '+', '.join(ages)
+        if self.data('mission').get('execution_mode') == 'replay':
+            replay, gate = self.data('replay'), self.data('gate')
+            planned = command_text(replay.get('command')) if self.fresh('replay', now) else '过期/未收到'
+            received = command_text(gate.get('command_input')) if self.fresh('gate', now) else '过期/未收到'
+            sent_age = gate.get('api_sent_age_sec')
+            sent = (command_text(gate.get('api_sent_command'))
+                    if self.fresh('gate', now) and isinstance(sent_age, (int, float)) and 0 <= sent_age <= .5
+                    else '过期/未下发')
+            speed, age = gate.get('measured_speed_mps'), gate.get('measured_speed_age_sec')
+            measured = (f'{speed:.3f}m/s' if isinstance(speed, (int, float))
+                        and isinstance(age, (int, float)) and 0 <= age <= .5 and self.fresh('gate', now) else '未知/过期')
+            reply_age = gate.get('api_response_age_sec')
+            reply = (f"api={gate.get('api_response_id')}, code={gate.get('api_response_code')}"
+                     if self.fresh('gate', now) and isinstance(reply_age, (int, float)) and 0 <= reply_age <= 2.
+                     else '未收到新鲜的匹配回执')
+            line += f'｜速度链 跟随[{planned}] → 门控输入[{received}] → 接口发布[{sent}]；实测 {measured}；Sport {reply}'
+        return line
 
 
 def main(argv=None):

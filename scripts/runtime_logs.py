@@ -39,6 +39,25 @@ def visible(label, text):
     return True
 
 
+def signal_reader(child, signum):
+    """Signal only a child log-reader group, including a sudo-owned monitor."""
+    if child.poll() is not None:
+        return True
+    try:
+        os.killpg(child.pid, signum)
+        return True
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        # runtime/bin/docker execs sudo. Its monitor can be root-owned even
+        # though we created the process group. Reuse terminal authorization;
+        # never ask for a password from a pipe or signal a container/service.
+        result = subprocess.run(['sudo', '-n', '/bin/kill', '-s', signum.name,
+                                 '--', '-'+str(child.pid)],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+        return result.returncode == 0 or child.poll() is not None
+
+
 def main():
     states = {name: owned_state(name) for name in ('louti-indoor', 'louti-patrol')}
     rows = commands(states)
@@ -46,6 +65,7 @@ def main():
         raise RuntimeError('没有室内运行进程；启动未完成')
     print('实时运行日志：定位、复走、运动门控与原始报错会直接显示。Ctrl+C 只退出日志，不会停车。', flush=True)
     selector, children, buffers, failures = selectors.DefaultSelector(), [], {}, []
+    interrupted = False
     try:
         for label, command in rows:
             child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -75,22 +95,25 @@ def main():
                     if text and visible(label, text):
                         print(f'[{label}] {text}', flush=True)
     except KeyboardInterrupt:
+        interrupted = True
         print('\n已退出日志查看；停车请点暂停。', flush=True)
     finally:
         selector.close()
         for child in children:
             if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                signal_reader(child, signal.SIGTERM)
         for child in children:
             try:
                 child.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=2)
-    if failures:
+                if signal_reader(child, signal.SIGKILL):
+                    child.wait(timeout=2)
+                else:
+                    print(f'日志读取进程 {child.pid} 尚未退出；未停止任何导航容器。', file=sys.stderr)
+            finally:
+                if child.stdout is not None:
+                    child.stdout.close()
+    if failures and not interrupted:
         raise RuntimeError('日志连接失败：'+'、'.join(failures))
 
 

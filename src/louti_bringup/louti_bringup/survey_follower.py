@@ -108,6 +108,7 @@ class SurveyFollower:
         self.radius, self.corridor = physical_radius+obstacle_margin, corridor
         self.progress, self.speed, self.last_time = 0., 0., None
         self.started, self.fault = False, None
+        self.diagnostics = {}
 
     def point(self, arc):
         arc = float(np.clip(arc, 0., self.total))
@@ -162,6 +163,9 @@ class SurveyFollower:
         target = self.point(lookahead)
         direction = target[:2]-position[:2]
         error = angle(math.atan2(direction[1], direction[0])-yaw) if np.linalg.norm(direction) > .005 else 0.
+        self.diagnostics = dict(position=position.tolist(), yaw_rad=float(yaw),
+                                target=target.tolist(), heading_error_rad=float(error),
+                                route_distance_m=float(distance), max_speed_mps=self.max_speed)
         if not completed and abs(error) > 2.8:
             return self.fail('实测路线需要接近 180 度原地掉头，请先调整起始朝向或路线', enabled)
         wanted_speed = min(self.max_speed, math.sqrt(max(0., 2*.3*remaining)))
@@ -204,4 +208,5 @@ class SurveyFollower:
             return self.result(True, '实测轨迹回放已就绪，等待明确启用运动')
         if completed:
             return self.result(True, '已到实测轨迹终点', completed=True)
-        return self.result(True, '正在连续跟随实测轨迹', (self.speed, 0., yaw_rate))
+        reason = '原地调整朝向，前进速度为零' if abs(error) > .6 else '正在连续跟随实测轨迹'
+        return self.result(True, reason, (self.speed, 0., yaw_rate))
