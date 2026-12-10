@@ -1,0 +1,33 @@
+# Preserve successful .o files from the failed legacy Docker build.
+ARG LOUTI_ELEVATOR_CACHE
+FROM ${LOUTI_ELEVATOR_CACHE}
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+WORKDIR /opt/louti_elevator
+
+# A checkpoint from another source/patch revision must not be used silently.
+COPY docker/elevator.lock.json /tmp/louti-elevator-resume.lock.json
+RUN cmp /tmp/louti-elevator-resume.lock.json /opt/louti_elevator_build/docker/elevator.lock.json \
+    && test -s /opt/louti_elevator/build/lio/CMakeCache.txt \
+    && python3 /opt/louti_elevator_build/scripts/fetch_elevator.py --dest /opt/louti_elevator
+
+# Keep exactly the previous CMake args and directories. No clean/reconfigure or
+# optimization changes: make can reuse every already completed object file.
+# MAKEFLAGS prevents colcon from appending its own CPU-count-based -jN argument.
+RUN source /opt/ros/humble/setup.bash \
+    && source /opt/louti/install/setup.bash \
+    && python3 -c 'from colcon_cmake.task.cmake.build import CmakeBuildTask; assert CmakeBuildTask._get_make_arguments(None, {"MAKEFLAGS": "-j1 -l1"}) == [], "colcon would override single-job mode"; print("Verified: one compiler job, retained object files")' \
+    && MAKEFLAGS="-j1 -l1" CMAKE_BUILD_PARALLEL_LEVEL=1 colcon build \
+      --base-paths /opt/louti_elevator/src --packages-select lio \
+      --executor sequential --event-handlers console_direct+ \
+      --cmake-args -DLOUTI_HEADLESS=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+    && test -x /opt/louti_elevator/install/lio/lib/lio/lio \
+    && mkdir -p /opt/louti_elevator/src/lio/PCD /opt/louti_elevator/src/lio/temp
+
+COPY docker/elevator-entrypoint.sh /usr/local/bin/louti-elevator-entrypoint
+RUN chmod 0755 /usr/local/bin/louti-elevator-entrypoint
+LABEL io.louti.project="shan504/louti" io.louti.component="elevator-lio" \
+      io.louti.elevator-revision="48687967aaf20d5fa5f66195dd4e4e9b85849bc1"
+WORKDIR /runtime
+ENTRYPOINT ["/usr/local/bin/louti-elevator-entrypoint"]
+CMD ["bash"]

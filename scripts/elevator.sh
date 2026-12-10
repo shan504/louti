@@ -14,7 +14,7 @@ docker info >/dev/null 2>&1 || die 'Docker access denied; use the project Docker
 case "$1" in
   build)
     docker image inspect louti:humble >/dev/null 2>&1 || die 'Existing louti:humble base image is required.'
-    jobs="${LOUTI_BUILD_JOBS:-2}"
+    jobs="${LOUTI_BUILD_JOBS:-1}"
     [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die 'LOUTI_BUILD_JOBS must be a positive integer.'
     args=()
     for key in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy; do

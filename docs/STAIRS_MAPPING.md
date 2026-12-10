@@ -24,6 +24,14 @@ bash scripts/elevator.sh logs
 
 17890 是已经建立的代理转发，仅用于下载。新增 Elevator-LIO 首次需要编译一次，只构建新 `lio` 包；沿用本机 `louti:humble` 中已有 Livox SDK/驱动、SCAN 和 Humble。不会重编这套基础环境，也不修改农场镜像。后续正常启动省略 `build`。
 
+如果编译日志出现 `c++: fatal error: Killed signal terminated program cc1plus`，说明编译进程被系统杀掉，并行编译内存压力是常见原因。构建默认已改为单任务，同时设置 `MAKEFLAGS` 与 `CMAKE_BUILD_PARALLEL_LEVEL`，避免 colcon 按 CPU 核数另加并行参数。旧 legacy Docker 失败容器保留时，用日志中 Step 13 的真实容器 ID 续编：
+
+```bash
+bash scripts/resume_elevator_build.sh 9ae05f1185d2
+```
+
+脚本核对停止状态、编译命令和固定源码/补丁版本，保留已完成的对象文件，离线续编并完成镜像收尾。不会启动原失败容器的高并行命令，不清除构建缓存，不修改农场或主机交换分区。
+
 启动先保持静止，完成约 200 条 IMU 初始化和初始雷达地图。确认累积点云、机身方向和高度稳定，再用 Go2 原遥控器/已有运动模式进行楼梯采集。该入口不自动站起、切爬楼步态或使能运动。
 
 Foxglove 保持 `ws://192.168.1.230:8766`，继续使用原 Go2 面板：
