@@ -5,6 +5,8 @@ import math
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .stair_landing import StairLandingGuide
+
 
 def angle(value):
     return math.atan2(math.sin(value), math.cos(value))
@@ -200,6 +202,7 @@ class SurveyFollower:
         self.points, self.lengths = points.copy(), lengths
         self.arc = np.r_[0., np.cumsum(lengths)]
         self.total = float(self.arc[-1])
+        self.stair_guide = StairLandingGuide(self.points, self.arc)
         self.max_speed, self.max_yaw, self.body_height = max_speed, max_yaw, body_height
         self.radius, self.corridor = physical_radius+obstacle_margin, corridor
         self.collision_check_enabled = collision_check_enabled
@@ -310,6 +313,9 @@ class SurveyFollower:
         high = min(self.total, self.progress+max(.10, self.max_speed*dt+.06))
         if not self.started:
             high = min(self.total, .20)
+        if self.stair_guide.active is not None:
+            high = min(high, self.stair_guide.sections[self.stair_guide.active]['gate_arc_m'])
+            low = min(low, high)
         start = max(0, int(np.searchsorted(self.arc, low, side='right')-1))
         end = min(len(self.lengths), int(np.searchsorted(self.arc, high, side='right')))
         candidates = []
@@ -328,18 +334,23 @@ class SurveyFollower:
         lookahead = min(self.total, self.progress+.30)
         target = self.point(lookahead)
         recovered = 0.
+        stair = self.stair_guide.select(self.progress, position, self.point, enabled)
         # Only recover a degenerate carrot, not every corner or reverse leg.
         # Preflight must not consume progress.
-        if enabled and lookahead < self.total and np.linalg.norm(target[:2]-position[:2]) < .15:
+        if stair is None and enabled and lookahead < self.total and np.linalg.norm(target[:2]-position[:2]) < .15:
             accepted = self.nearby_prefix(position, self.progress)
             recovered = accepted-self.progress
             self.progress = accepted
             lookahead = min(self.total, self.progress+.30)
             target = self.point(lookahead)
+        if stair is not None:
+            target, lookahead = stair['target'], stair['target_arc']
         remaining = self.total-self.progress
         completed = remaining <= .08 and np.linalg.norm(position-self.points[-1]) <= .08
         direction = target[:2]-position[:2]
         error = angle(math.atan2(direction[1], direction[0])-yaw) if np.linalg.norm(direction) > .005 else 0.
+        if stair is not None:
+            error = angle(stair['heading']-yaw)
         self.diagnostics = dict(position=position.tolist(), yaw_rad=float(yaw),
                                 target=target.tolist(), heading_error_rad=float(error),
                                 target_distance_xy_m=float(np.linalg.norm(direction)),
@@ -347,15 +358,20 @@ class SurveyFollower:
                                 route_distance_m=float(distance), max_speed_mps=self.max_speed,
                                 collision_check_enabled=self.collision_check_enabled,
                                 transient_clouds_filtered=self.transient_clouds_filtered)
+        self.diagnostics['stair_phase'] = 'ordinary' if stair is None else 'approach_landing'
+        if stair is not None:
+            self.diagnostics['stair_landing'] = {k: v for k, v in stair.items() if k not in ('target', 'heading')}
         # A stair landing can legitimately reverse the route heading. Turn
         # toward the ordered target at any angle without latching a fault;
         # keep translation zero until aligned, using the same yaw-rate limit.
         wanted_speed = min(self.max_speed, math.sqrt(max(0., 2*.3*remaining)))
         wanted_speed *= max(0., math.cos(error))**2
-        if abs(error) > .6 or completed or not enabled:
+        if abs(error) > .6 or completed or not enabled or (stair is not None and stair['hold']):
             wanted_speed = 0.
         self.speed = min(wanted_speed, self.speed+.3*dt)
         yaw_rate = float(np.clip(error, -self.max_yaw, self.max_yaw)) if not completed else 0.
+        if stair is not None and stair['hold']:
+            yaw_rate = 0.
         if self.collision_check_enabled:
             # Check the upcoming recorded route AND the actual commanded short
             # motion. The two offset cylinders match SCAN's 0.18 m body offsets.
@@ -394,4 +410,7 @@ class SurveyFollower:
         if completed:
             return self.result(True, '已到实测轨迹终点', completed=True)
         reason = '原地调整朝向，前进速度为零' if abs(error) > .6 else '正在连续跟随实测轨迹'
+        if stair is not None:
+            reason = ('已到平台入口，等待机身位置与高度确认' if stair['hold'] else
+                      '沿当前楼梯方向上行，到平台后再转弯')
         return self.result(True, reason, (self.speed, 0., yaw_rate))

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 from louti_bringup.patrol_map import PatrolMap
+from louti_bringup.stair_landing import landing_sections
+from louti_bringup.taught_optimization import arc_length
 from louti_bringup.taught_route import load_replay_route
 
 
@@ -37,6 +39,13 @@ def main():
     print(f'已生成连续复走路线：{replay.length_m:.2f} 米，{len(replay.points)} 个连续路径采样。', flush=True)
     print(f'局部短折返已合并：{replay.small_backtracks_removed} 处；'
           f'整理前 {replay.length_before_cleanup_m:.2f} 米 → 执行 {replay.length_m:.2f} 米。', flush=True)
+    sections = landing_sections(replay.points, arc_length(replay.points))
+    print(f'上楼后转弯：识别到 {len(sections)} 段直线爬升及水平平台入口。', flush=True)
+    for section in sections:
+        print(f"  执行路线 {section['start_arc_m']:.2f}–{section['gate_arc_m']:.2f} 米："
+              f"平台入口高度 {section['gate_position'][2]:.2f} 米；到平台入口后放开转向。", flush=True)
+    if not sections:
+        print('未识别到可靠的平台入口，沿用普通跟随；不能据此确认三个楼梯段已处理。', flush=True)
     print(f'起点 XYZ：{replay.points[0].round(3).tolist()}；终点 XYZ：{replay.points[-1].round(3).tolist()}。', flush=True)
     print('保留原始先后顺序与楼梯高度，中间不设停留点；此检查未启动运动。', flush=True)
 
